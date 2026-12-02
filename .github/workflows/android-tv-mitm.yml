@@ -714,6 +714,26 @@ jobs:
           EOS
           chmod +x /tmp/recover_emulator.sh
           echo "health monitor + auto-recovery scripts ready"
+          # ---- screencap sanity check ----
+          # The mount-namespace bind storm + framework restart can leave the
+          # guest display pipeline wedged: adb getprop still works (so the
+          # health monitor sees a healthy device) but `screencap` blocks
+          # forever - the browser GUIs would show a dead screen. Catch it
+          # here and reboot the emulator once.
+          SC_OK=0
+          for i in $(seq 1 6); do
+            if timeout 40 adb -s emulator-5554 exec-out screencap -p > /tmp/sc-check.png 2>/dev/null && [ "$(stat -c%s /tmp/sc-check.png 2>/dev/null || echo 0)" -gt 10000 ]; then
+              SC_OK=1
+              echo "screencap sanity check OK on attempt $i ($(stat -c%s /tmp/sc-check.png) bytes)"
+              break
+            fi
+            echo "screencap sanity check attempt $i failed - retrying"
+            sleep 10
+          done
+          if [ "$SC_OK" != "1" ]; then
+            echo "::warning::screencap stuck after the framework restart - rebooting the emulator once"
+            bash /tmp/recover_emulator.sh || true
+          fi
           # block QUIC/UDP 443 so apps cannot bypass the HTTP proxy
           sudo iptables -A OUTPUT -p udp --dport 443 -j DROP || true
           # nudge some device traffic through the proxy so the capture is not empty
@@ -726,6 +746,7 @@ jobs:
 
       - name: Bypass the Android TV first-boot setup wizard
         run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           bash /tmp/skip_setup.sh || true
           adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
           identify -format 'after-setup-skip.png: %wx%h mean=%[fx:int(mean*255)]\n' /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
@@ -745,6 +766,8 @@ jobs:
 
       - name: Screen evidence + adb screencap web viewer (X11-free GUI)
         run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          command -v adb >/dev/null || { echo "::error::adb not on PATH"; exit 1; }
           sudo apt-get install -y -qq imagemagick x11-apps >/dev/null
           python3 -m pip install --quiet pillow
           # public key: only people holding the URL can watch / send input
@@ -1182,6 +1205,7 @@ jobs:
           END=$(( $(date +%s) + MIN * 60 ))
           FAILS=0
           RECOVERIES=0
+          VIEWER_FAILS=0
           while [ "$(date +%s)" -lt "$END" ]; do
             sleep 300
             STAMP="[$(date -u '+%Y-%m-%d %H:%M:%S')]"
@@ -1198,8 +1222,19 @@ jobs:
                 adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
                 LUM="$(adb -s emulator-5554 exec-out screencap -p 2>/dev/null | convert png:- -colorspace Gray -format '%[fx:mean]' info:- 2>/dev/null || echo '?')"
               fi
+              # the 1fps viewer must also produce frames: a wedged guest
+              # display pipeline blocks screencap forever while getprop still
+              # works (the emulator health check above stays green), so watch
+              # the viewer locally and recover after 3 silent rounds
+              VC="$(curl -s -m 20 -o /dev/null -w '%{http_code}' "http://127.0.0.1:6090/screen.jpg?key=${TV_VIEWER_KEY}" 2>/dev/null || true)"
+              if [ "$VC" = "200" ]; then VIEWER_FAILS=0; else VIEWER_FAILS=$((VIEWER_FAILS+1)); fi
               UP="$(timeout 15 adb -s emulator-5554 shell cat /proc/uptime 2>/dev/null | tr -d '\r' | cut -d' ' -f1 || true)"
-              echo "$STAMP session alive: boot_completed=1 settings=found, guest uptime=${UP:-?}s, screen-luma=${LUM:-?}, recoveries=$RECOVERIES"
+              echo "$STAMP session alive: boot_completed=1 settings=found, guest uptime=${UP:-?}s, screen-luma=${LUM:-?}, viewer=$VC (fails=$VIEWER_FAILS), recoveries=$RECOVERIES"
+              if [ "$VIEWER_FAILS" -ge 3 ]; then
+                echo "$STAMP viewer produced no frames for $VIEWER_FAILS rounds - guest display likely wedged, running recovery"
+                bash /tmp/recover_emulator.sh || true
+                VIEWER_FAILS=0
+              fi
               # refresh the evidence files roughly once an hour (final artifact keeps the newest)
               if [ $((SECONDS % 3600)) -lt 300 ]; then
                 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest-latest.png 2>/dev/null || true

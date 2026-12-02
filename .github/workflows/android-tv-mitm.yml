@@ -132,19 +132,38 @@ jobs:
       - name: Start mitmweb HTTP(S) capture proxy
         run: |
           pipx install mitmproxy
+          # pipx on GitHub runners installs into /opt/pipx_bin (already on PATH),
+          # NOT $HOME/.local/bin - resolve the real location.
+          MITMWEB_BIN="$(command -v mitmweb || true)"
+          if [ -z "$MITMWEB_BIN" ]; then
+            MITMWEB_BIN="$(find /opt/pipx_bin "$HOME/.local/bin" /opt/pipx -name mitmweb -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "$MITMWEB_BIN" ]; then
+            echo "::error::mitmweb binary not found after pipx install"
+            exit 1
+          fi
+          echo "mitmweb binary: $MITMWEB_BIN"
           MITM_WEB_PW="$(openssl rand -hex 8)"
           echo "MITM_WEB_PW=$MITM_WEB_PW" >> "$GITHUB_ENV"
-          nohup "$HOME/.local/bin/mitmweb" \
+          nohup "$MITMWEB_BIN" \
             --listen-host 0.0.0.0 --listen-port 8080 \
             --web-host 127.0.0.1 --web-port 8081 \
             --set web_password="$MITM_WEB_PW" \
             --set web_open_browser=false \
+            --set block_global=false \
             --set confdir="$HOME/.mitmproxy" \
             --set save_stream_file="$HOME/capture.flows" \
             > /tmp/mitmweb.log 2>&1 &
-          sleep 8
+          sleep 10
           ls -l "$HOME/.mitmproxy/" || true
-          tail -n 5 /tmp/mitmweb.log || true
+          if [ ! -s "$HOME/.mitmproxy/mitmproxy-ca-cert.cer" ]; then
+            echo "::error::mitmproxy CA was not generated - mitmweb failed to start"
+            cat /tmp/mitmweb.log || true
+            exit 1
+          fi
+          curl -s -o /dev/null -w 'mitmweb UI local check: %{http_code} (403 = login page, expected)\n' http://127.0.0.1:8081/
+          curl -s -x http://127.0.0.1:8080 -o /dev/null -w 'proxy local check (http via mitm): %{http_code}\n' http://example.com
+          tail -n 5 /tmp/mitmweb.log
 
       - name: Boot the Android TV emulator inside Xvfb
         run: |
@@ -185,26 +204,115 @@ jobs:
       - name: Trust mitmproxy CA system-wide and route all traffic through it
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          for i in 1 2 3; do adb -s emulator-5554 root >/dev/null 2>&1 && break; sleep 3; done || true
+          for i in 1 2 3; do adb -s emulator-5554 root 2>&1 || true; sleep 3; done
           sleep 5
           adb -s emulator-5554 wait-for-device
+          ROOT_OK=""
+          for i in 1 2 3 4 5; do
+            OUT="$(adb -s emulator-5554 shell id 2>/dev/null | tr -d '\r' || true)"
+            echo "$OUT"
+            echo "$OUT" | grep -q 'uid=0' && ROOT_OK=1 && break
+            sleep 3
+          done
+          if [ -z "$ROOT_OK" ]; then
+            echo "::error::adb root failed - the CA install needs a rootable image (use the android-tv tag, not a Play-Store image)"
+            exit 1
+          fi
           CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
+          if [ ! -s "$CERT" ]; then
+            echo "::error::mitmproxy CA not found at $CERT - mitmweb did not start correctly"
+            tail -n 50 /tmp/mitmweb.log || true
+            exit 1
+          fi
           HASH="$(openssl x509 -inform PEM -subject_hash_old -noout -in "$CERT")"
-          # keep a copy on the device for manual install if /system is not writable
+          echo "mitmproxy CA subject hash: $HASH"
+          # keep a copy on the device for manual install if everything else fails
           adb -s emulator-5554 push "$CERT" /sdcard/mitmproxy-ca-cert.cer || true
           adb -s emulator-5554 remount > /tmp/remount.log 2>&1 || true
-          if adb -s emulator-5554 push "$CERT" "/system/etc/security/cacerts/$HASH.0" \
-             && adb -s emulator-5554 shell "chmod 644 /system/etc/security/cacerts/$HASH.0" \
-             && adb -s emulator-5554 shell "ls /system/etc/security/cacerts/$HASH.0" ; then
-            echo "mitmproxy CA installed as a SYSTEM certificate (HTTPS will be decrypted)"
+
+          # Android 14+ keeps the system CA store inside the read-only conscrypt
+          # APEX (/apex/com.android.conscrypt/cacerts). Writing to /system alone
+          # is NOT enough. We build a merged store on a tmpfs and bind-mount it
+          # into every mount namespace (global + zygote + running apps).
+          # See https://httptoolkit.com/blog/android-14-install-system-ca-certificate
+          cat > /tmp/install-ca.sh <<'EOS'
+          #!/system/bin/sh
+          HASH="$1"
+          SRC=/data/local/tmp/mitm-ca.pem
+          STORE=/system/etc/security/cacerts
+          APEX=/apex/com.android.conscrypt/cacerts
+          TMP=/data/local/tmp/ca-copy
+          mkdir -p "$TMP" 2>/dev/null
+          rm -f "$TMP"/* 2>/dev/null
+          if [ -d "$APEX" ]; then
+            echo "conscrypt APEX store detected - using Android 14+ injection"
+            cp "$APEX"/* "$TMP"/ 2>/dev/null
+            mkdir -p "$STORE" 2>/dev/null
+            if ! mount -t tmpfs tmpfs "$STORE"; then
+              echo "ERR: cannot mount tmpfs on $STORE"
+              exit 2
+            fi
+            cp "$TMP"/* "$STORE"/
+            cp "$SRC" "$STORE/$HASH.0"
+            chown 0:0 "$STORE"/* 2>/dev/null
+            chmod 644 "$STORE"/*
+            chcon u:object_r:system_file:s0 "$STORE"/* 2>/dev/null
+            mount --bind "$STORE" "$APEX" 2>/dev/null || echo "WARN: global apex bind failed"
+            # propagate the merged store into every mount namespace
+            # (zygote first => all apps started later inherit it automatically)
+            for PID in $(cd /proc && ls -d [0-9]* 2>/dev/null); do
+              if [ -e "/proc/$PID/root$APEX" ] && [ ! -e "/proc/$PID/root$APEX/$HASH.0" ]; then
+                if command -v nsenter >/dev/null 2>&1; then
+                  nsenter --mount="/proc/$PID/ns/mnt" -- mount --bind "$STORE" "$APEX" 2>/dev/null || true
+                fi
+                mount --bind "$STORE" "/proc/$PID/root$APEX" 2>/dev/null || true
+              fi
+            done
+            # verify from the zygote's own point of view
+            for ZPID in $(pidof zygote zygote64 2>/dev/null || true); do
+              if [ -e "/proc/$ZPID/root$APEX/$HASH.0" ]; then
+                echo "CA_VISIBLE_IN_ZYGOTE"
+                break
+              fi
+            done
           else
-            echo "::warning::Could not write to /system - CA was left at /sdcard/mitmproxy-ca-cert.cer (install it manually through the GUI if needed). Plain HTTP is still captured."
+            echo "classic system store (Android 13 and below)"
+            mount -o remount,rw /system 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
+            if ! cp "$SRC" "$STORE/$HASH.0"; then
+              echo "ERR: cannot write to $STORE"
+              exit 2
+            fi
+            chown 0:0 "$STORE/$HASH.0" 2>/dev/null
+            chmod 644 "$STORE/$HASH.0"
           fi
+          if ls "$STORE/$HASH.0" >/dev/null 2>&1; then
+            echo "CA_OK"
+          else
+            echo "ERR: certificate is not in the store"
+            exit 2
+          fi
+          EOS
+          adb -s emulator-5554 push /tmp/install-ca.sh /data/local/tmp/install-ca.sh
+          adb -s emulator-5554 shell sh /data/local/tmp/install-ca.sh "$HASH" | tee /tmp/ca-install.log
+          if ! grep -aq CA_OK /tmp/ca-install.log; then
+            echo "::error::CA installation failed - see log above"
+            exit 1
+          fi
+          if grep -aq CA_VISIBLE_IN_ZYGOTE /tmp/ca-install.log; then
+            echo "mitmproxy CA is visible from the zygote namespace: apps trust it and HTTPS will be decrypted"
+          else
+            echo "::warning::CA not visible from zygote namespace - already-running apps may not trust it until restarted"
+          fi
+
           # global proxy: the emulator host machine is 10.0.2.2 as seen from Android
           adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080
           # block QUIC/UDP 443 so apps cannot bypass the HTTP proxy
           sudo iptables -A OUTPUT -p udp --dport 443 -j DROP || true
           adb -s emulator-5554 shell settings get global http_proxy
+          # nudge some device traffic through the proxy so the capture is not empty
+          adb -s emulator-5554 shell am start -a android.intent.action.VIEW -d "https://example.com" >/dev/null 2>&1 || true
+          sleep 10
+          echo "capture.flows size after smoke traffic: $(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0) bytes"
 
       - name: Start VNC server and noVNC web GUI
         run: |

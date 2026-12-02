@@ -7,13 +7,13 @@ One workflow spins up a fully instrumented **Android TV emulator** on a GitHub-h
 | Android TV emulator (1080p, API 34 by default) | KVM-accelerated `ubuntu-latest` + `system-images;android-<api>;<tag>;x86` |
 | TV screen in your **browser** (public URL) | Xvfb + x11vnc + noVNC, tunneled via a free Cloudflare quick tunnel (`*.trycloudflare.com`) |
 | **ADB connect** from anywhere | emulator `adbd` (5555) tunneled via `bore.pub` TCP tunnel |
-| **HTTP(S) capture** | mitmweb with its web UI on a public URL; mitmproxy CA installed as a *system* cert; device-wide proxy `10.0.2.2:8080`; QUIC blocked |
+| **HTTP(S) capture** | mitmweb with its web UI on a public URL; mitmproxy CA installed as a *system* cert — on Android 14 the read-only conscrypt APEX store is overlaid with a merged tmpfs store via bind-mounts into every mount namespace (global + zygote + running apps, see [HTTPToolkit's method](https://httptoolkit.com/blog/android-14-install-system-ca-certificate/)); device-wide proxy `10.0.2.2:8080`; QUIC blocked |
 
 ## Run it
 
 1. Open **Actions → "Android TV + public GUI + ADB + HTTP capture" → Run workflow**.
 2. Inputs: `run_minutes` (default 120, max 300), `api_level` (default 34), `tv_tag` (`android-tv` AOSP/adb-rootable or `google-tv`).
-3. After ~5-6 minutes open the job summary — it contains:
+3. After ~4-6 minutes open the job summary — it contains:
 
 ```
 TV screen in your browser (noVNC) | https://<random>.trycloudflare.com/vnc.html?autoconnect=true
@@ -47,7 +47,7 @@ curl -X POST \
 - The repo is **public**, so workflow logs and job summaries — including tunnel URLs and passwords — are visible to anyone. Use a private repo if the captured traffic is sensitive.
 - One session at a time (`concurrency` cancels the previous run).
 - Swapping the capture tool: mitmweb is used because it runs headless with a web UI. HTTP Toolkit / Reqble are desktop apps — if you prefer them, add an install step and launch them under `DISPLAY=:99` (you can then drive them by mouse through the noVNC GUI) and point the device proxy at their port instead of 8080.
-- The `android-tv` tag is AOSP (rootable: `adb root` works, used for the system CA install). `google-tv` ships Google apps but blocks `adb root`, so the CA can only be installed as a user cert (manual, via GUI).
+- The `android-tv` tag is AOSP (`adb root` works — required for the system CA install; this is the tested path). `google-tv` ships Google apps; `adb root` may fail there, in which case the CA can only be installed as a user cert (manual, via GUI) and most apps will not trust it.
 
 ## Security
 

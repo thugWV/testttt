@@ -553,13 +553,33 @@ jobs:
             echo "::warning::CA not visible from zygote namespace - already-running apps may not trust it until restarted"
           fi
 
-          # global proxy: the emulator host machine is 10.0.2.2 as seen from Android
-          adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080
+          # global proxy: the emulator host machine is 10.0.2.2 as seen from
+          # Android. Right after boot the settings service can transiently
+          # fail with "Failure calling service settings: Failed transaction"
+          # (run 46890272400) - retry with verification until it sticks.
+          PROXY_OK=0
+          for i in $(seq 1 18); do
+            if adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080 >/dev/null 2>&1; then
+              GETP="$(adb -s emulator-5554 shell settings get global http_proxy 2>/dev/null | tr -d '\r' || true)"
+              if [ "$GETP" = "10.0.2.2:8080" ]; then
+                PROXY_OK=1
+                echo "device-wide proxy set to $GETP (attempt $i)"
+                break
+              fi
+            fi
+            echo "settings put attempt $i failed - retrying in 10s"
+            sleep 10
+          done
+          if [ "$PROXY_OK" != "1" ]; then
+            echo "::warning::could not set the device-wide http_proxy automatically. Set it manually in the TV GUI (Settings > Network) or via: adb shell settings put global http_proxy 10.0.2.2:8080"
+          fi
           # block QUIC/UDP 443 so apps cannot bypass the HTTP proxy
           sudo iptables -A OUTPUT -p udp --dport 443 -j DROP || true
-          adb -s emulator-5554 shell settings get global http_proxy
           # nudge some device traffic through the proxy so the capture is not empty
           adb -s emulator-5554 shell am start -a android.intent.action.VIEW -d "https://example.com" >/dev/null 2>&1 || true
+          if adb -s emulator-5554 shell command -v wget >/dev/null 2>&1; then
+            adb -s emulator-5554 shell wget -q -O /dev/null https://example.com >/dev/null 2>&1 || true
+          fi
           sleep 10
           echo "capture.flows size after smoke traffic: $(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0) bytes"
 

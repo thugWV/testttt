@@ -1,0 +1,256 @@
+name: Android TV + public GUI + ADB + HTTP capture
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: "Minutes to keep the session alive (max 300)"
+        required: true
+        default: "120"
+      api_level:
+        description: "API level of the Android TV system image"
+        required: true
+        default: "34"
+      tv_tag:
+        description: "TV image flavor (android-tv = AOSP, adb-rootable; google-tv = with Google apps)"
+        required: true
+        type: choice
+        default: "android-tv"
+        options:
+          - android-tv
+          - google-tv
+
+# Only one live session at a time (ports/tunnels would collide otherwise)
+concurrency:
+  group: android-tv-session
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      ANDROID_HOME: /home/runner/android-tv-sdk
+      ANDROID_SDK_ROOT: /home/runner/android-tv-sdk
+      AVD_NAME: tv
+      DISPLAY: :99
+      TV_IMAGE: system-images;android-${{ inputs.api_level }};${{ inputs.tv_tag }};x86
+
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm || true
+
+      - name: Install GUI and capture packages (Xvfb, x11vnc, websockify, mitmproxy)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            xvfb x11vnc websockify openbox \
+            libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
+            libnss3 libxcomposite1 libxcursor1 libxdamage1 libxfixes3 \
+            libxi6 libxrandr2 libxss1 libxtst6 libsm6 libice6
+          git clone --depth 1 https://github.com/novnc/noVNC "$HOME/noVNC"
+
+      - name: Set up Android SDK with TV system image
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -sSL -o /tmp/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q /tmp/clt.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          if ! "$SDKM" "emulator" "platform-tools" "$TV_IMAGE"; then
+            echo "::error::Could not install $TV_IMAGE. TV images currently available:"
+            "$SDKM" --list 2>/dev/null | grep -Ei '(android-tv|google-tv)' || true
+            exit 1
+          fi
+
+      - name: Create the Android TV AVD (1080p)
+        run: |
+          AVDM="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          echo no | "$AVDM" create avd -n "$AVD_NAME" -k "$TV_IMAGE" -d tv_1080p --force \
+            || echo no | "$AVDM" create avd -n "$AVD_NAME" -k "$TV_IMAGE" --force
+          CFG="$HOME/.android/avd/$AVD_NAME.avd/config.ini"
+          {
+            echo "hw.lcd.width=1920"
+            echo "hw.lcd.height=1080"
+            echo "hw.lcd.density=320"
+            echo "hw.device.name=Android TV (1080p)"
+          } >> "$CFG"
+          cat "$CFG"
+
+      - name: Start mitmweb HTTP(S) capture proxy
+        run: |
+          pipx install mitmproxy
+          MITM_WEB_PW="$(openssl rand -hex 8)"
+          echo "MITM_WEB_PW=$MITM_WEB_PW" >> "$GITHUB_ENV"
+          nohup "$HOME/.local/bin/mitmweb" \
+            --listen-host 0.0.0.0 --listen-port 8080 \
+            --web-host 127.0.0.1 --web-port 8081 \
+            --set web_password="$MITM_WEB_PW" \
+            --set web_open_browser=false \
+            --set confdir="$HOME/.mitmproxy" \
+            --set save_stream_file="$HOME/capture.flows" \
+            > /tmp/mitmweb.log 2>&1 &
+          sleep 8
+          ls -l "$HOME/.mitmproxy/" || true
+          tail -n 5 /tmp/mitmweb.log || true
+
+      - name: Boot the Android TV emulator inside Xvfb
+        run: |
+          Xvfb :99 -screen 0 2000x1200x24 -nolisten tcp &
+          sleep 2
+          openbox > /tmp/openbox.log 2>&1 &
+          nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
+            -writable-system -no-snapshot -wipe-data -no-audio -no-boot-anim -no-metrics \
+            -gpu swiftshader_indirect -memory 2048 -port 5554 \
+            -netdelay none -netspeed full \
+            > /tmp/emulator.log 2>&1 &
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          adb start-server
+          BOOTED=0
+          for i in $(seq 1 120); do
+            sleep 5
+            BOOT="$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$BOOT" = "1" ]; then
+              BOOTED=1
+              echo "Emulator booted after ~$((i*5)) seconds"
+              break
+            fi
+          done
+          if [ "$BOOTED" != "1" ]; then
+            echo "::error::Emulator did not boot within 10 minutes"
+            tail -n 200 /tmp/emulator.log || true
+            exit 1
+          fi
+
+      - name: Trust mitmproxy CA system-wide and route all traffic through it
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          for i in 1 2 3; do adb -s emulator-5554 root >/dev/null 2>&1 && break; sleep 3; done || true
+          sleep 5
+          adb -s emulator-5554 wait-for-device
+          CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
+          HASH="$(openssl x509 -inform PEM -subject_hash_old -noout -in "$CERT")"
+          # keep a copy on the device for manual install if /system is not writable
+          adb -s emulator-5554 push "$CERT" /sdcard/mitmproxy-ca-cert.cer || true
+          adb -s emulator-5554 remount > /tmp/remount.log 2>&1 || true
+          if adb -s emulator-5554 push "$CERT" "/system/etc/security/cacerts/$HASH.0" \
+             && adb -s emulator-5554 shell "chmod 644 /system/etc/security/cacerts/$HASH.0" \
+             && adb -s emulator-5554 shell "ls /system/etc/security/cacerts/$HASH.0" ; then
+            echo "mitmproxy CA installed as a SYSTEM certificate (HTTPS will be decrypted)"
+          else
+            echo "::warning::Could not write to /system - CA was left at /sdcard/mitmproxy-ca-cert.cer (install it manually through the GUI if needed). Plain HTTP is still captured."
+          fi
+          # global proxy: the emulator host machine is 10.0.2.2 as seen from Android
+          adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080
+          # block QUIC/UDP 443 so apps cannot bypass the HTTP proxy
+          sudo iptables -A OUTPUT -p udp --dport 443 -j DROP || true
+          adb -s emulator-5554 shell settings get global http_proxy
+
+      - name: Start VNC server and noVNC web GUI
+        run: |
+          VNC_PW="$(openssl rand -hex 6)"
+          echo "VNC_PW=$VNC_PW" >> "$GITHUB_ENV"
+          nohup x11vnc -display :99 -rfbport 5900 -passwd "$VNC_PW" -forever -shared \
+            > /tmp/x11vnc.log 2>&1 &
+          nohup websockify --web="$HOME/noVNC" 6080 localhost:5900 \
+            > /tmp/websockify.log 2>&1 &
+          sleep 3
+          curl -s -o /dev/null -w 'noVNC local check: %{http_code}\n' http://localhost:6080/vnc.html
+
+      - name: Create public URLs (cloudflared for web UIs, bore for raw TCP)
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -sSL -o "$HOME/bin/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x "$HOME/bin/cloudflared"
+          BORE_URL="$(curl -s https://api.github.com/repos/ekzhang/bore/releases/latest | grep -oE 'https://[^"]+x86_64-unknown-linux[^"]+' | head -n 1 || true)"
+          if [ -z "$BORE_URL" ]; then
+            BORE_URL="https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz"
+          fi
+          curl -sSL "$BORE_URL" -o /tmp/bore.tgz
+          tar -xzf /tmp/bore.tgz -C "$HOME/bin"
+          chmod +x "$HOME/bin/bore"
+
+          # web GUI (noVNC) and mitmweb UI -> public HTTPS URLs
+          nohup "$HOME/bin/cloudflared" tunnel --url http://localhost:6080 --protocol http2 --no-autoupdate > /tmp/cf-gui.log 2>&1 &
+          nohup "$HOME/bin/cloudflared" tunnel --url http://localhost:8081 --protocol http2 --no-autoupdate > /tmp/cf-mitm.log 2>&1 &
+          # raw TCP: ADB port and the mitmproxy port
+          nohup "$HOME/bin/bore" local 5555 --to bore.pub > /tmp/bore-adb.log 2>&1 &
+          nohup "$HOME/bin/bore" local 8080 --to bore.pub > /tmp/bore-proxy.log 2>&1 &
+
+          GUI_URL=""
+          MITM_URL=""
+          ADB_EP=""
+          PROXY_EP=""
+          for i in $(seq 1 45); do
+            sleep 2
+            if [ -z "$GUI_URL" ]; then  GUI_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-gui.log | head -n 1 || true)"; fi
+            if [ -z "$MITM_URL" ]; then MITM_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-mitm.log | head -n 1 || true)"; fi
+            if [ -z "$ADB_EP" ]; then   ADB_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-adb.log | head -n 1 || true)"; fi
+            if [ -z "$PROXY_EP" ]; then PROXY_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-proxy.log | head -n 1 || true)"; fi
+            if [ -n "$GUI_URL" ] && [ -n "$MITM_URL" ] && [ -n "$ADB_EP" ] && [ -n "$PROXY_EP" ]; then break; fi
+          done
+          {
+            echo "GUI_URL=$GUI_URL"
+            echo "MITM_URL=$MITM_URL"
+            echo "ADB_EP=$ADB_EP"
+            echo "PROXY_EP=$PROXY_EP"
+          } >> "$GITHUB_ENV"
+          if [ -z "$GUI_URL" ] || [ -z "$ADB_EP" ]; then
+            echo "::warning::Some tunnels did not come up - check the tunnel logs"
+            tail -n 30 /tmp/cf-gui.log /tmp/cf-mitm.log /tmp/bore-adb.log /tmp/bore-proxy.log || true
+          fi
+
+      - name: Connection summary
+        run: |
+          {
+            echo "# Android TV session is live"
+            echo
+            echo "| Service | How to connect |"
+            echo "|---|---|"
+            echo "| TV screen in your browser (noVNC) | ${GUI_URL}/vnc.html?autoconnect=true |"
+            echo "| VNC password | \`${VNC_PW}\` |"
+            echo "| mitmweb capture UI | ${MITM_URL} (password: \`${MITM_WEB_PW}\`) |"
+            echo "| ADB | \`adb connect ${ADB_EP}\` |"
+            echo "| Global HTTP(S) proxy for your own test device | ${PROXY_EP} |"
+            echo
+            echo "Keyboard = TV remote: arrow keys move the D-pad, Enter = select, Esc = Back, Home = Home."
+            echo "The mitmproxy CA is installed as a system certificate and the device-wide proxy is 10.0.2.2:8080, so app HTTP(S) traffic shows up in mitmweb."
+            echo "Install apps to inspect with: \`adb -s emulator-5554 install app.apk\`."
+            echo "All captured flows are also saved to \`capture.flows\` and uploaded as a job artifact when the session ends."
+            echo
+            echo "If \`adb connect\` from your machine shows *unauthorized*, accept the debugging dialog on the TV screen via the browser GUI."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep session alive
+        env:
+          RUN_MINUTES: ${{ inputs.run_minutes }}
+        run: |
+          MIN="${RUN_MINUTES:-120}"
+          case "$MIN" in ''|*[!0-9]*) MIN=120;; esac
+          if [ "$MIN" -gt 300 ]; then MIN=300; fi
+          if [ "$MIN" -lt 5 ]; then MIN=5; fi
+          echo "Keeping the session alive for $MIN minutes..."
+          END=$(( $(date +%s) + MIN * 60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            sleep 300
+            echo "[$(date -u '+%Y-%m-%d %H:%M:%S')] session still alive"
+          done
+          echo "Session time is up."
+
+      - name: Upload captured flows
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capture-flows
+          path: /home/runner/capture.flows
+          if-no-files-found: ignore

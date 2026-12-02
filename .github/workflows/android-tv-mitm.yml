@@ -630,9 +630,43 @@ jobs:
           adb -s emulator-5554 shell settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
           adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
           adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+          # also skip the first-boot TV setup wizard on every re-tune (the
+          # auto-recovery script calls this script after each reboot)
+          bash /tmp/skip_setup.sh >/dev/null 2>&1 || true
           echo "tv_tune: keep-awake applied (stayon + plugged-in-stay-on + no timeout + no screensaver + WAKEUP + HOME)"
           EOS
           chmod +x /tmp/tv_tune.sh
+          # ---- skip the Android TV first-boot setup wizard ----
+          # The TV images boot into a setup wizard ("unplug the Ethernet cable
+          # to continue" / Google sign-in) that relaunches itself as the HOME
+          # activity until provisioning is marked complete. Mark it complete
+          # and disable the wizard packages so the launcher takes over.
+          cat > /tmp/skip_setup.sh <<'EOS'
+          #!/bin/bash
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          A="adb -s emulator-5554"
+          $A shell settings put secure user_setup_complete 1 >/dev/null 2>&1 || true
+          $A shell settings put global device_provisioned 1 >/dev/null 2>&1 || true
+          $A shell settings put secure tv_user_setup_complete 1 >/dev/null 2>&1 || true
+          WIZ="$($A shell pm list packages 2>/dev/null | tr -d '\r' | sed 's/^package://' | grep -iE 'setupwizard|setupwraith|wraith|provision' || true)"
+          for P in $WIZ com.google.android.tungsten.setupwraith; do
+            [ -z "$P" ] && continue
+            $A shell pm disable-user --user 0 "$P" >/dev/null 2>&1 \
+              && echo "skip_setup: disabled wizard package $P" || true
+          done
+          FOCUS="$($A shell dumpsys window 2>/dev/null | tr -d '\r' | grep -m1 'mCurrentFocus' | sed 's/.*mCurrentFocus=//' || true)"
+          PKG="$(echo "$FOCUS" | sed -n 's/.* u0 \([^/ ]*\).*/\1/p')"
+          case "$PKG" in
+            *setup*|*wizard*|*wraith*|*provision*|*tungsten*)
+              echo "skip_setup: wizard still in foreground ($FOCUS) - force-stopping $PKG"
+              $A shell am force-stop "$PKG" >/dev/null 2>&1 || true
+              ;;
+          esac
+          $A shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+          $A shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+          echo "skip_setup: foreground now: $($A shell dumpsys window 2>/dev/null | tr -d '\r' | grep -m1 'mCurrentFocus' | sed 's/.*mCurrentFocus=//' || true)"
+          EOS
+          chmod +x /tmp/skip_setup.sh
           bash /tmp/tv_tune.sh
           echo "$HASH" > /tmp/ca-hash.txt
           # ---- automatic recovery used by the session health monitor ----
@@ -689,6 +723,14 @@ jobs:
           fi
           sleep 10
           echo "capture.flows size after smoke traffic: $(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0) bytes"
+
+      - name: Bypass the Android TV first-boot setup wizard
+        run: |
+          bash /tmp/skip_setup.sh || true
+          adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
+          identify -format 'after-setup-skip.png: %wx%h mean=%[fx:int(mean*255)]\n' /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
+          echo "--- disabled (setup-related) packages ---"
+          adb -s emulator-5554 shell pm list packages -d 2>/dev/null | tr -d '\r' | grep -iE 'setup|wraith|provision' || true
 
       - name: Start VNC server and noVNC web GUI
         run: |
@@ -1009,6 +1051,22 @@ jobs:
             if [ -n "$CF_ADB_URL" ]; then ADB_EP="${CF_ADB_URL#https://}"; fi
             echo "ADB_EP=$ADB_EP"
           fi
+          if [ -z "$PROXY_EP" ]; then
+            echo "bore.pub unreachable - starting cloudflared TCP tunnel for the HTTP proxy"
+            nohup "$CF" tunnel --url tcp://localhost:8080 --protocol http2 --no-autoupdate > /tmp/cf-proxy.log 2>&1 &
+            CF_PROXY_URL=""
+            for i in $(seq 1 24); do
+              sleep 5
+              CF_PROXY_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-proxy.log 2>/dev/null | head -n 1 || true)"
+              if [ -n "$CF_PROXY_URL" ]; then break; fi
+              if ! pgrep -f "cloudflared tunnel --url tcp://localhost:8080" >/dev/null; then
+                echo "cloudflared tcp :8080 died without a URL (round $i) - restarting" >&2
+                nohup "$CF" tunnel --url tcp://localhost:8080 --protocol http2 --no-autoupdate > /tmp/cf-proxy.log 2>&1 &
+              fi
+            done
+            if [ -n "$CF_PROXY_URL" ]; then PROXY_EP="cf-tcp:${CF_PROXY_URL#https://}"; fi
+            echo "PROXY_EP=$PROXY_EP"
+          fi
           # Last-resort fallback for the web GUIs: anonymous localhost.run SSH
           # tunnel (no account, supports websockets, so noVNC still works).
           lhr_fallback () {  # $1 = local port, $2 = log file; echoes the URL
@@ -1085,7 +1143,9 @@ jobs:
             else
               echo "| ADB | unavailable this session (bore.pub unreachable) |"
             fi
-            if [ -n "$PROXY_EP" ]; then
+            if [ "${PROXY_EP#cf-tcp:}" != "$PROXY_EP" ]; then
+              echo "| Global HTTP(S) proxy for your own test device | bore.pub down; cloudflared TCP tunnel: locally run \`cloudflared access tcp --hostname ${PROXY_EP#cf-tcp:} --url localhost:8080\`, then point your device at \`localhost:8080\` |"
+            elif [ -n "$PROXY_EP" ]; then
               echo "| Global HTTP(S) proxy for your own test device | ${PROXY_EP} |"
             else
               echo "| Global HTTP(S) proxy for your own test device | unavailable this session (bore.pub unreachable; the emulator itself still proxies through 10.0.2.2:8080) |"

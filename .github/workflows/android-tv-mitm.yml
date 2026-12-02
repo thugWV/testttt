@@ -566,6 +566,34 @@ jobs:
             echo "::warning::CA not visible from zygote namespace - already-running apps may not trust it until restarted"
           fi
 
+          # The mount-namespace bind-mount storm above can leave system_server
+          # wedged: run 46897507931 hit 18 straight 'Failure calling service
+          # settings' right after the injection, after which the screen froze
+          # and the guest produced no more traffic. A clean framework restart
+          # (stop/start) settles every namespace; the merged CA store stays
+          # visible because it is mounted in the root namespace.
+          echo "restarting the Android framework to settle the mount namespaces"
+          adb -s emulator-5554 shell stop || true
+          sleep 5
+          adb -s emulator-5554 shell start || true
+          SETTLED=0
+          for i in $(seq 1 60); do
+            if timeout 10 adb -s emulator-5554 shell service check settings 2>/dev/null | tr -d '\r' | grep -q found; then
+              SETTLED=1
+              echo "settings service responsive again after the framework restart (attempt $i)"
+              break
+            fi
+            sleep 5
+          done
+          if [ "$SETTLED" != "1" ]; then
+            echo "::warning::settings service still unresponsive after the framework restart - continuing"
+          fi
+          if adb -s emulator-5554 shell ls /apex/com.android.conscrypt/cacerts/ 2>/dev/null | tr -d '\r' | grep -q "$HASH"; then
+            echo "CA still visible after the framework restart"
+          else
+            echo "::warning::CA not visible after the framework restart"
+          fi
+
           # global proxy: the emulator host machine is 10.0.2.2 as seen from
           # Android. Right after boot the settings service can transiently
           # fail with "Failure calling service settings: Failed transaction"
@@ -633,6 +661,14 @@ jobs:
             adb -s emulator-5554 remount >/dev/null 2>&1 || true
             adb -s emulator-5554 shell sh /data/local/tmp/install-ca.sh "$HASH" 2>&1 | tail -n 3 || true
           fi
+          echo "recovery: restarting the Android framework"
+          adb -s emulator-5554 shell stop || true
+          sleep 5
+          adb -s emulator-5554 shell start || true
+          for i in $(seq 1 60); do
+            if timeout 10 adb -s emulator-5554 shell service check settings 2>/dev/null | tr -d '\r' | grep -q found; then break; fi
+            sleep 5
+          done
           for i in $(seq 1 6); do
             adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080 >/dev/null 2>&1 && break
             sleep 5
@@ -862,12 +898,14 @@ jobs:
             sleep 300
             STAMP="[$(date -u '+%Y-%m-%d %H:%M:%S')]"
             adb start-server >/dev/null 2>&1 || true
-            if adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' | grep -q '^1$'; then
+            KERNEL_OK="$(timeout 15 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            FW_OK="$(timeout 15 adb -s emulator-5554 shell service check settings 2>/dev/null | tr -d '\r' || true)"
+            if [ "$KERNEL_OK" = "1" ] && echo "$FW_OK" | grep -q found; then
               FAILS=0
               # keep the screen awake and leave a heartbeat in the logs
               adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-              UP="$(adb -s emulator-5554 shell cat /proc/uptime 2>/dev/null | tr -d '\r' | cut -d' ' -f1 || true)"
-              echo "$STAMP session alive: boot_completed=1, guest uptime=${UP:-?}s, recoveries=$RECOVERIES"
+              UP="$(timeout 15 adb -s emulator-5554 shell cat /proc/uptime 2>/dev/null | tr -d '\r' | cut -d' ' -f1 || true)"
+              echo "$STAMP session alive: boot_completed=1 settings=found, guest uptime=${UP:-?}s, recoveries=$RECOVERIES"
             else
               FAILS=$((FAILS+1))
               echo "$STAMP WARNING: emulator unresponsive (failure #$FAILS)"

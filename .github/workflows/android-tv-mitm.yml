@@ -150,13 +150,27 @@ jobs:
           WORK="$(mktemp -d)"
           # Files to append as an extra cpio archive. The GKI escape hatch
           # (system/core/init/first_stage_init.cpp): if /force_debuggable
-          # exists, first-stage init copies /adb_debug.prop to
-          # /debug_ramdisk/adb_debug.prop, which property loading reads LAST -
-          # overriding even /system/build.prop - enabling adb root.
+          # exists, first-stage init copies /adb_debug.prop and
+          # /userdebug_plat_sepolicy.cil to /debug_ramdisk/, sets
+          # INIT_FORCE_DEBUGGABLE, and property loading + sepolicy compilation
+          # pick them up: ro.debuggable=1 overrides /system/build.prop (debug
+          # ramdisk props are read LAST) and the userdebug sepolicy defines
+          # the 'su' domain that adbd needs for setcon(u:r:su:s0) when running
+          # as root. Minimal su domain: permissive, so no allow rules needed.
           mkdir -p "$WORK/extra"
           : > "$WORK/extra/force_debuggable"
           printf 'ro.debuggable=1\nro.secure=0\nro.adb.secure=0\n' > "$WORK/extra/adb_debug.prop"
           printf 'ro.debuggable=1\nro.secure=0\n' > "$WORK/extra/default.prop"
+          cat > "$WORK/extra/userdebug_plat_sepolicy.cil" <<'CILEOF'
+          (type su)
+          (roletype object_r su)
+          (typeattributeset domain (su))
+          (typeattributeset coredomain (su))
+          (typeattributeset mlstrustedsubject (su))
+          (typepermissive su)
+          CILEOF
+          echo "--- extra userdebug_plat_sepolicy.cil ---"
+          cat "$WORK/extra/userdebug_plat_sepolicy.cil"
           cat > /tmp/patch_ramdisk.py <<'PYEOF'
           import os
           import struct

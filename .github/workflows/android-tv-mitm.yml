@@ -132,46 +132,120 @@ jobs:
       - name: Patch the image ramdisk so adb root works on production images
         run: |
           set -e
-          sudo apt-get install -y -qq cpio gzip >/dev/null
+          sudo apt-get install -y -qq cpio gzip lz4 >/dev/null
           IMGDIR="$ANDROID_HOME/$(echo "${TV_IMAGE//;//}")"
+          RD="$IMGDIR/ramdisk.img"
           echo "image dir: $IMGDIR"
           ls -la "$IMGDIR"
-          RD="$IMGDIR/ramdisk.img"
+          echo "--- VerifiedBootParams.textproto (informational) ---"
+          cat "$IMGDIR/VerifiedBootParams.textproto" 2>/dev/null || true
           if [ ! -f "$RD" ]; then
             echo "::error::ramdisk.img not found in the image dir (see listing above)"
             exit 1
           fi
+          echo "--- ramdisk.img first bytes ---"
+          od -A x -t x1z -v "$RD" | head -3
           WORK="$(mktemp -d)"
           mkdir -p "$WORK/x"
-          cd "$WORK/x"
-          if gzip -t "$RD" 2>/dev/null; then
-            zcat "$RD" | cpio -idm --quiet
-          else
-            cpio -idm --quiet < "$RD"
-          fi
-          ls | head -20
-          if [ ! -f default.prop ]; then
-            echo "::error::default.prop not found inside the ramdisk - unexpected format (see listing above)"
-            exit 1
-          fi
-          echo "--- original default.prop ---"
-          cat default.prop
-          set_prop() {
-            KEY="$1"; VAL="$2"
-            if grep -q "^$KEY=" default.prop; then
-              sed -i "s/^$KEY=.*/$KEY=$VAL/" default.prop
-            else
-              echo "$KEY=$VAL" >> default.prop
-            fi
-          }
+          cat > /tmp/patch_ramdisk.py <<'PYEOF'
+          import os
+          import struct
+          import subprocess
+          import sys
+
+          path, work = sys.argv[1], sys.argv[2]
+          data = open(path, 'rb').read()
+          print(f'ramdisk size: {len(data)}, first bytes: {data[:32].hex()}')
+
+          # The emulator ships ramdisk.img either as a plain (optionally
+          # compressed) cpio archive or wrapped in an Android boot image
+          # v3/v4 (magic "ANDROID!", no page alignment).
+          bootimg = False
+          if data[:8] == b'ANDROID!':
+              kernel_size, ramdisk_size = struct.unpack('<II', data[8:16])
+              header_size = struct.unpack('<I', data[20:24])[0]
+              header_version = struct.unpack('<I', data[40:44])[0]
+              r_off = header_size + kernel_size
+              payload = data[r_off:r_off + ramdisk_size]
+              tail = data[r_off + ramdisk_size:]
+              bootimg = True
+              print(f'boot image v{header_version}: kernel={kernel_size} '
+                    f'ramdisk={ramdisk_size} header={header_size} tail={len(tail)}')
+          else:
+              payload, tail, r_off = data, b'', 0
+
+          comp = 'raw'
+          if payload[:4] in (b'\x04\x22\x4d\x18', b'\x02\x21\x4c\x18'):
+              comp = 'lz4'
+              payload_out = subprocess.run(['lz4', '-dc'], input=payload,
+                                           capture_output=True, check=True).stdout
+          elif payload[:2] == b'\x1f\x8b':
+              comp = 'gzip'
+              payload_out = subprocess.run(['gzip', '-dc'], input=payload,
+                                           capture_output=True, check=True).stdout
+          else:
+              payload_out = payload
+          print(f'compression: {comp}, cpio magic: {payload_out[:6]}')
+          if payload_out[:6] not in (b'070701', b'070707'):
+              print(f'::error::unrecognized ramdisk payload (magic {payload_out[:6]!r})')
+              sys.exit(2)
+
+          # run as root so cpio can create device nodes / keep ownership
+          subprocess.run(['cpio', '-idm', '--quiet'], input=payload_out,
+                         cwd=work, check=True)
+
+          dp = os.path.join(work, 'default.prop')
+          if not os.path.isfile(dp):
+              print('::error::default.prop not found inside the ramdisk')
+              print('entries:', os.listdir(work)[:30])
+              sys.exit(2)
+          print('--- original default.prop ---')
+          print(open(dp).read())
+
+          def set_prop(key, val):
+              lines = open(dp).read().splitlines()
+              out, seen = [], False
+              for l in lines:
+                  if l.startswith(key + '='):
+                      out.append(key + '=' + val)
+                      seen = True
+                  else:
+                      out.append(l)
+              if not seen:
+                  out.append(key + '=' + val)
+              open(dp, 'w').write('\n'.join(out) + '\n')
+
           # adbd refuses root on production builds; these two properties flip it
-          set_prop ro.debuggable 1
-          set_prop ro.secure 0
-          echo "--- patched default.prop ---"
-          cat default.prop
-          find . -mindepth 1 -print0 | cpio --null -o -H newc --quiet | gzip -9 > "$WORK/ramdisk-patched.img"
-          cp "$WORK/ramdisk-patched.img" "$RD"
-          echo "patched ramdisk installed:"
+          set_prop('ro.debuggable', '1')
+          set_prop('ro.secure', '0')
+          print('--- patched default.prop ---')
+          print(open(dp).read())
+
+          new_cpio = subprocess.run(
+              'find . -mindepth 1 -print0 | cpio --null -o -H newc --quiet',
+              shell=True, cwd=work, capture_output=True, check=True).stdout
+
+          if comp == 'gzip':
+              payload_new = subprocess.run(['gzip', '-9c'], input=new_cpio,
+                                           capture_output=True, check=True).stdout
+          elif comp == 'lz4':
+              payload_new = subprocess.run(['lz4', '-c'], input=new_cpio,
+                                           capture_output=True, check=True).stdout
+          else:
+              payload_new = new_cpio
+          print(f'new cpio bytes: {len(new_cpio)}, new payload bytes: {len(payload_new)}')
+
+          if bootimg:
+              blob = bytearray(data[:r_off] + payload_new + tail)
+              struct.pack_into('<I', blob, 12, len(payload_new))  # ramdisk_size
+              blob = bytes(blob)
+          else:
+              blob = payload_new
+          open(path, 'wb').write(blob)
+          print(f'patched ramdisk written: {len(blob)} bytes')
+          PYEOF
+          sudo python3 /tmp/patch_ramdisk.py "$RD" "$WORK/x"
+          echo "patched ramdisk in place:"
           ls -la "$RD"
 
       - name: Start mitmweb HTTP(S) capture proxy

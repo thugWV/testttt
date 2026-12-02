@@ -53,6 +53,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             xvfb x11vnc websockify openbox \
+            libpulse0 libsndfile1 libtcmalloc-minimal4 \
             libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
             libnss3 libxcomposite1 libxcursor1 libxdamage1 libxfixes3 \
@@ -150,16 +151,24 @@ jobs:
           Xvfb :99 -screen 0 2000x1200x24 -nolisten tcp &
           sleep 2
           openbox > /tmp/openbox.log 2>&1 &
+          echo "=== qemu shared libraries still missing (must be empty) ==="
+          ldd "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64" 2>/dev/null | grep "not found" || true
           nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
             -writable-system -no-snapshot -wipe-data -no-audio -no-boot-anim -no-metrics \
             -gpu swiftshader_indirect -memory 2048 -port 5554 \
             -netdelay none -netspeed full \
             > /tmp/emulator.log 2>&1 &
+          EMU_PID=$!
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           adb start-server
           BOOTED=0
-          for i in $(seq 1 120); do
+          for i in $(seq 1 180); do
             sleep 5
+            if ! kill -0 "$EMU_PID" 2>/dev/null; then
+              echo "::error::Emulator process died after ~$((i*5)) seconds"
+              tail -n 100 /tmp/emulator.log || true
+              exit 1
+            fi
             BOOT="$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
             if [ "$BOOT" = "1" ]; then
               BOOTED=1
@@ -168,7 +177,7 @@ jobs:
             fi
           done
           if [ "$BOOTED" != "1" ]; then
-            echo "::error::Emulator did not boot within 10 minutes"
+            echo "::error::Emulator did not boot within 15 minutes"
             tail -n 200 /tmp/emulator.log || true
             exit 1
           fi

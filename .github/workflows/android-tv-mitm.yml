@@ -12,13 +12,13 @@ on:
         required: true
         default: "34"
       tv_tag:
-        description: "TV image flavor (android-tv = AOSP, adb-rootable; google-tv = with Google apps)"
+        description: "TV image flavor (google-tv = Google APIs, secure-adb + adb-rootable; android-tv = AOSP production build, adb root is BLOCKED)"
         required: true
         type: choice
-        default: "android-tv"
+        default: "google-tv"
         options:
-          - android-tv
           - google-tv
+          - android-tv
 
 # Only one live session at a time (ports/tunnels would collide otherwise)
 concurrency:
@@ -167,6 +167,14 @@ jobs:
 
       - name: Boot the Android TV emulator inside Xvfb
         run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          # Create the adb host key pair and expose it as a vendor key BEFORE
+          # launching the emulator: secure-adb images (google-tv) otherwise show
+          # an "allow USB debugging?" confirmation dialog that headless CI can
+          # never click, leaving the device stuck as "unauthorized".
+          adb start-server
+          ls -l "$HOME/.android/adbkey" "$HOME/.android/adbkey.pub" || true
+          export ADB_VENDOR_KEYS="$HOME/.android/adbkey.pub"
           Xvfb :99 -screen 0 2000x1200x24 -nolisten tcp &
           sleep 2
           openbox > /tmp/openbox.log 2>&1 &
@@ -178,8 +186,6 @@ jobs:
             -netdelay none -netspeed full \
             > /tmp/emulator.log 2>&1 &
           EMU_PID=$!
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          adb start-server
           BOOTED=0
           for i in $(seq 1 180); do
             sleep 5
@@ -197,6 +203,7 @@ jobs:
           done
           if [ "$BOOTED" != "1" ]; then
             echo "::error::Emulator did not boot within 15 minutes"
+            adb devices -l || true
             tail -n 200 /tmp/emulator.log || true
             exit 1
           fi

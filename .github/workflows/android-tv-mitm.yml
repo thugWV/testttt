@@ -148,7 +148,15 @@ jobs:
           echo "--- image build.prop (ro.* flags) ---"
           grep -nE '^ro\.(debuggable|secure|build\.type)' "$IMGDIR/build.prop" 2>/dev/null || echo "(no ro.debuggable/ro.secure in image build.prop)"
           WORK="$(mktemp -d)"
-          mkdir -p "$WORK/x"
+          # Files to append as an extra cpio archive. The GKI escape hatch
+          # (system/core/init/first_stage_init.cpp): if /force_debuggable
+          # exists, first-stage init copies /adb_debug.prop to
+          # /debug_ramdisk/adb_debug.prop, which property loading reads LAST -
+          # overriding even /system/build.prop - enabling adb root.
+          mkdir -p "$WORK/extra"
+          : > "$WORK/extra/force_debuggable"
+          printf 'ro.debuggable=1\nro.secure=0\nro.adb.secure=0\n' > "$WORK/extra/adb_debug.prop"
+          printf 'ro.debuggable=1\nro.secure=0\n' > "$WORK/extra/default.prop"
           cat > /tmp/patch_ramdisk.py <<'PYEOF'
           import os
           import struct
@@ -156,7 +164,7 @@ jobs:
           import sys
           import zlib
 
-          path, work = sys.argv[1], sys.argv[2]
+          path, extradir = sys.argv[1], sys.argv[2]
           data = open(path, 'rb').read()
           print(f'ramdisk size: {len(data)}, first bytes: {data[:32].hex()}')
 
@@ -164,9 +172,7 @@ jobs:
 
           def scan_lz4_legacy(buf, off):
               # Kernel rule (lib/decompress_unlz4.c): a 4-byte block size of 0
-              # ends the segment; embedded magic values are skipped. Anything
-              # after the terminator belongs to the NEXT ramdisk segment
-              # (vendor ramdisk with the first-stage fstab!) and must survive.
+              # ends the segment; embedded magic values are skipped.
               assert struct.unpack_from('<I', buf, off)[0] == LZ4_LEGACY_MAGIC
               pos, blocks = off + 4, 0
               while pos + 4 <= len(buf):
@@ -184,9 +190,8 @@ jobs:
               print(f'lz4-legacy: {blocks} blocks, segment ends at EOF {len(buf)}')
               return len(buf)
 
-          # The emulator ships ramdisk.img either as a plain (optionally
-          # compressed) cpio archive - possibly a CONCATENATION of segments -
-          # or wrapped in an Android boot image v3/v4 (magic "ANDROID!").
+          # The file is either a plain (optionally compressed, possibly
+          # multi-segment) cpio or an Android boot image v3/v4.
           bootimg = False
           if data[:8] == b'ANDROID!':
               kernel_size, ramdisk_size = struct.unpack('<II', data[8:16])
@@ -197,118 +202,77 @@ jobs:
               tail = data[r_off + ramdisk_size:]
               bootimg = True
               print(f'boot image v{header_version}: kernel={kernel_size} '
-                    f'ramdisk={ramdisk_size} header={header_size} tail={len(tail)}')
+                    f'ramdisk={ramdisk_size} header={header_size}')
           else:
-              payload, tail, r_off = data, b'', 0
+              payload, r_off, tail = data, 0, b''
 
-          comp = 'raw'
+          # decompress the FIRST segment, remember everything after it
           if payload[:4] == b'\x02\x21\x4c\x18':
-              comp = 'lz4legacy'
               try:
                   seg_end = scan_lz4_legacy(payload, 0)
                   blob = payload if seg_end >= len(payload) else payload[:seg_end - 4]
                   seg_tail = b'' if seg_end >= len(payload) else payload[seg_end:]
-                  payload_out = subprocess.run(['lz4', '-dc'], input=blob,
-                                               capture_output=True, check=True).stdout
-                  print(f'lz4-legacy: decompressed {len(payload_out)} bytes; '
-                        f'preserved tail {len(seg_tail)} bytes, tail head: {seg_tail[:24].hex()}')
+                  stream = subprocess.run(['lz4', '-dc'], input=blob,
+                                          capture_output=True, check=True).stdout
+                  print(f'lz4-legacy: decompressed {len(stream)} bytes, '
+                        f'preserved tail {len(seg_tail)} bytes')
                   tail = seg_tail + tail
               except ValueError as e:
                   print('WARN: lz4-legacy scan failed:', e)
-                  payload_out = subprocess.run(['lz4', '-dc'], input=payload,
-                                               capture_output=True, check=True).stdout
+                  stream = subprocess.run(['lz4', '-dc'], input=payload,
+                                          capture_output=True, check=True).stdout
           elif payload[:4] == b'\x04\x22\x4d\x18':
-              comp = 'lz4frame'
-              payload_out = subprocess.run(['lz4', '-dc'], input=payload,
-                                           capture_output=True, check=True).stdout
+              stream = subprocess.run(['lz4', '-dc'], input=payload,
+                                      capture_output=True, check=True).stdout
           elif payload[:2] == b'\x1f\x8b':
-              comp = 'gzip'
               d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-              payload_out = d.decompress(payload) + d.flush()
-              consumed = len(payload) - len(d.unused_data)
-              print(f'gzip: consumed {consumed} of {len(payload)}; '
+              stream = d.decompress(payload) + d.flush()
+              print(f'gzip: consumed {len(payload) - len(d.unused_data)} bytes, '
                     f'preserved tail {len(d.unused_data)} bytes')
               tail = d.unused_data + tail
           else:
-              payload_out = payload
-          print(f'compression: {comp}, cpio magic: {payload_out[:6]}, '
-                f'trailers: {payload_out.count(b"TRAILER!!!")}')
-          if payload_out[:6] not in (b'070701', b'070707'):
-              print(f'::error::unrecognized ramdisk payload (magic {payload_out[:6]!r})')
+              stream = payload
+
+          print(f'cpio stream: {len(stream)} bytes, magic {stream[:6]}, '
+                f'archives (TRAILER count): {stream.count(b"TRAILER!!!")}')
+          if stream[:6] not in (b'070701', b'070707'):
+              print(f'::error::unrecognized ramdisk payload (magic {stream[:6]!r})')
               sys.exit(2)
 
-          # run as root so cpio can create device nodes / keep ownership
-          subprocess.run(['cpio', '-idm', '--quiet'], input=payload_out,
-                         cwd=work, check=True)
-          print('ramdisk entries (depth 2):')
-          for root, dirs, files in os.walk(work):
-              depth = root[len(work):].count(os.sep)
-              if depth <= 1:
-                  for name in dirs + files:
-                      print(' ', os.path.relpath(os.path.join(root, name), work))
-
-          # GKI-style ramdisks have no default.prop; create one. init reads it
-          # before /system/build.prop, so ro.debuggable=1 wins over the
-          # production build settings and adbd allows root.
-          dp = os.path.join(work, 'default.prop')
-          created = not os.path.isfile(dp)
-          if created:
-              open(dp, 'w').write('')
-          print('--- original default.prop ---')
-          print(open(dp).read())
-
-          def set_prop(key, val):
-              lines = open(dp).read().splitlines()
-              out, seen = [], False
-              for l in lines:
-                  if l.startswith(key + '='):
-                      out.append(key + '=' + val)
-                      seen = True
-                  else:
-                      out.append(l)
-              if not seen:
-                  out.append(key + '=' + val)
-              open(dp, 'w').write('\n'.join(out) + '\n')
-
-          # adbd refuses root on production builds; these two properties flip it
-          set_prop('ro.debuggable', '1')
-          set_prop('ro.secure', '0')
-          print('--- patched default.prop' + (' (newly created)' if created else '') + ' ---')
-          print(open(dp).read())
-
-          # GKI official escape hatch (system/core/init/first_stage_init.cpp):
-          # if /force_debuggable exists in the ramdisk, first-stage init copies
-          # /adb_debug.prop to /debug_ramdisk/adb_debug.prop, which property
-          # loading reads LAST - overriding even /system/build.prop - and
-          # second-stage init runs in userdebug mode to allow adb root.
-          open(os.path.join(work, 'force_debuggable'), 'w').close()
-          with open(os.path.join(work, 'adb_debug.prop'), 'w') as f:
-              f.write('ro.debuggable=1\nro.secure=0\nro.adb.secure=0\n')
-          print('created /force_debuggable and /adb_debug.prop in the ramdisk')
-
-          new_cpio = subprocess.run(
+          # Build the small extra archive. The original stream is left
+          # byte-identical: the kernel initramfs unpacker processes
+          # concatenated cpio archives sequentially, so appending is safe and
+          # the vendor ramdisk (fstab etc.) inside the original stream is
+          # fully preserved.
+          for root, dirs, files in os.walk(extradir):
+              for name in dirs:
+                  os.chown(os.path.join(root, name), 0, 0)
+              for name in files:
+                  p = os.path.join(root, name)
+                  os.chown(p, 0, 0)
+                  os.chmod(p, 0o644)
+          extra = subprocess.run(
               'find . -mindepth 1 -print0 | cpio --null -o -H newc --quiet',
-              shell=True, cwd=work, capture_output=True, check=True).stdout
+              shell=True, cwd=extradir, capture_output=True, check=True).stdout
+          print(f'extra archive: {len(extra)} bytes '
+                f'({", ".join(sorted(os.listdir(extradir)))})')
 
-          # gzip is the universally supported initramfs format (kernel
-          # CONFIG_RD_GZIP and the emulator both accept it); the following
-          # segments are re-appended byte-identical so the vendor ramdisk
-          # (fstab etc.) keeps working.
-          payload_new = subprocess.run(['gzip', '-9c'], input=new_cpio,
+          pad = b'\x00' * ((-len(stream)) % 4)
+          new_stream = stream + pad + extra
+          payload_new = subprocess.run(['gzip', '-9c'], input=new_stream,
                                        capture_output=True, check=True).stdout
-          print(f'new cpio bytes: {len(new_cpio)}, new payload bytes: {len(payload_new)}, '
-                f'preserved tail: {len(tail)}')
+          print(f'new gzip payload: {len(payload_new)} bytes, preserved tail: {len(tail)}')
 
           if bootimg:
               blob = bytearray(data[:r_off] + payload_new + tail)
               struct.pack_into('<I', blob, 12, len(payload_new))  # ramdisk_size
-              blob = bytes(blob)
+              out = bytes(blob)
           else:
-              blob = payload_new + tail
-          open(path, 'wb').write(blob)
-          print(f'patched ramdisk written: {len(blob)} bytes')
+              out = payload_new + tail
+          open(path, 'wb').write(out)
+          print(f'patched ramdisk written: {len(out)} bytes')
           PYEOF
-          sudo python3 /tmp/patch_ramdisk.py "$RD" "$WORK/x"
+          sudo python3 /tmp/patch_ramdisk.py "$RD" "$WORK/extra"
           echo "patched ramdisk in place:"
           ls -la "$RD"
 

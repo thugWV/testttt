@@ -245,13 +245,14 @@ jobs:
               'find . -mindepth 1 -print0 | cpio --null -o -H newc --quiet',
               shell=True, cwd=work, capture_output=True, check=True).stdout
 
-          if comp == 'gzip':
+          if bootimg or comp != 'raw':
+              # gzip is the universally supported initramfs format (kernel
+              # CONFIG_RD_GZIP and the emulator both accept it). lz4-legacy
+              # cannot be reproduced with modern lz4 CLI and raw cpio was not
+              # accepted by this boot chain, so always emit gzip here.
               payload_new = subprocess.run(['gzip', '-9c'], input=new_cpio,
                                            capture_output=True, check=True).stdout
           else:
-              # The original stream is LZ4 *legacy* format, which modern lz4 CLI
-              # can no longer produce (--legacy was removed). An uncompressed
-              # cpio initramfs is the native kernel format and always accepted.
               payload_new = new_cpio
           print(f'new cpio bytes: {len(new_cpio)}, new payload bytes: {len(payload_new)}')
 
@@ -321,7 +322,7 @@ jobs:
           ldd "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64" 2>/dev/null | grep "not found" || true
           nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
             -writable-system -no-snapshot -wipe-data -no-audio -no-boot-anim -no-metrics \
-            -gpu swiftshader_indirect -memory 2048 -port 5554 \
+            -gpu swiftshader_indirect -memory 2048 -port 5554 -show-kernel \
             -prop ro.debuggable=1 -prop ro.secure=0 -selinux permissive \
             -netdelay none -netspeed full \
             > /tmp/emulator.log 2>&1 &
@@ -344,7 +345,9 @@ jobs:
           if [ "$BOOTED" != "1" ]; then
             echo "::error::Emulator did not boot within 15 minutes"
             adb devices -l || true
-            tail -n 200 /tmp/emulator.log || true
+            echo "=== last kernel/init messages from emulator.log ==="
+            grep -aE 'init|panic|unpack|ramdisk|cpio|Rootfs|dm-|verity|avc|denied' /tmp/emulator.log | tail -n 40 || true
+            tail -n 60 /tmp/emulator.log || true
             exit 1
           fi
 

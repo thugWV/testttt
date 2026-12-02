@@ -231,6 +231,16 @@ jobs:
           print('--- patched default.prop' + (' (newly created)' if created else '') + ' ---')
           print(open(dp).read())
 
+          # GKI official escape hatch (system/core/init/first_stage_init.cpp):
+          # if /force_debuggable exists in the ramdisk, first-stage init copies
+          # /adb_debug.prop to /debug_ramdisk/adb_debug.prop, which property
+          # loading reads LAST - overriding even /system/build.prop - and
+          # second-stage init runs in userdebug mode to allow adb root.
+          open(os.path.join(work, 'force_debuggable'), 'w').close()
+          with open(os.path.join(work, 'adb_debug.prop'), 'w') as f:
+              f.write('ro.debuggable=1\nro.secure=0\nro.adb.secure=0\n')
+          print('created /force_debuggable and /adb_debug.prop in the ramdisk')
+
           new_cpio = subprocess.run(
               'find . -mindepth 1 -print0 | cpio --null -o -H newc --quiet',
               shell=True, cwd=work, capture_output=True, check=True).stdout
@@ -238,14 +248,10 @@ jobs:
           if comp == 'gzip':
               payload_new = subprocess.run(['gzip', '-9c'], input=new_cpio,
                                            capture_output=True, check=True).stdout
-          elif comp == 'lz4':
-              # the original stream is LZ4 *legacy* format (magic 02 21 4c 18):
-              # repack with --legacy so the loader accepts it unchanged
-              open('/tmp/new.cpio', 'wb').write(new_cpio)
-              subprocess.run(['lz4', '--legacy', '-f', '/tmp/new.cpio', '/tmp/new.lz4'],
-                             check=True)
-              payload_new = open('/tmp/new.lz4', 'rb').read()
           else:
+              # The original stream is LZ4 *legacy* format, which modern lz4 CLI
+              # can no longer produce (--legacy was removed). An uncompressed
+              # cpio initramfs is the native kernel format and always accepted.
               payload_new = new_cpio
           print(f'new cpio bytes: {len(new_cpio)}, new payload bytes: {len(payload_new)}')
 
@@ -316,7 +322,7 @@ jobs:
           nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
             -writable-system -no-snapshot -wipe-data -no-audio -no-boot-anim -no-metrics \
             -gpu swiftshader_indirect -memory 2048 -port 5554 \
-            -prop ro.debuggable=1 -prop ro.secure=0 \
+            -prop ro.debuggable=1 -prop ro.secure=0 -selinux permissive \
             -netdelay none -netspeed full \
             > /tmp/emulator.log 2>&1 &
           EMU_PID=$!
@@ -356,10 +362,14 @@ jobs:
             sleep 3
           done
           if [ -z "$ROOT_OK" ]; then
-            echo "::error::adb root failed - the ramdisk patch should have made ro.debuggable=1. Check the 'Patch the image ramdisk' step above."
-            adb -s emulator-5554 shell getprop ro.build.type ro.debuggable 2>/dev/null || true
+            echo "::error::adb root failed - the ramdisk patch should have enabled it. Check the 'Patch the image ramdisk' step above."
+            adb -s emulator-5554 shell getprop ro.build.type ro.debuggable ro.secure 2>/dev/null || true
             exit 1
           fi
+          echo "build/prop state:"
+          adb -s emulator-5554 shell getprop ro.build.type
+          adb -s emulator-5554 shell getprop ro.debuggable
+          adb -s emulator-5554 shell getprop ro.secure
           CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
           if [ ! -s "$CERT" ]; then
             echo "::error::mitmproxy CA not found at $CERT - mitmweb did not start correctly"

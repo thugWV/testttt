@@ -468,7 +468,12 @@ jobs:
           echo "mitmproxy CA subject hash: $HASH"
           # keep a copy on the device for manual install if everything else fails
           adb -s emulator-5554 push "$CERT" /sdcard/mitmproxy-ca-cert.cer || true
+          # the injection script below reads the CA from here (run 46888352315:
+          # 'cp: bad /data/local/tmp/mitm-ca.pem: No such file or directory' -
+          # this push was missing)
+          adb -s emulator-5554 push "$CERT" /data/local/tmp/mitm-ca.pem
           adb -s emulator-5554 remount > /tmp/remount.log 2>&1 || true
+          adb -s emulator-5554 shell ls -l /data/local/tmp/mitm-ca.pem
 
           # Android 14+ keeps the system CA store inside the read-only conscrypt
           # APEX (/apex/com.android.conscrypt/cacerts). Writing to /system alone
@@ -482,6 +487,10 @@ jobs:
           STORE=/system/etc/security/cacerts
           APEX=/apex/com.android.conscrypt/cacerts
           TMP=/data/local/tmp/ca-copy
+          if [ ! -s "$SRC" ]; then
+            echo "ERR: CA source $SRC missing - push it from the host first"
+            exit 2
+          fi
           mkdir -p "$TMP" 2>/dev/null
           rm -f "$TMP"/* 2>/dev/null
           if [ -d "$APEX" ]; then

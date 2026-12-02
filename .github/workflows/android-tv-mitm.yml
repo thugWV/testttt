@@ -35,6 +35,7 @@ jobs:
     env:
       ANDROID_HOME: /home/runner/android-tv-sdk
       ANDROID_SDK_ROOT: /home/runner/android-tv-sdk
+      ANDROID_AVD_HOME: /home/runner/.android/avd
       AVD_NAME: tv
       DISPLAY: :99
       TV_IMAGE: system-images;android-${{ inputs.api_level }};${{ inputs.tv_tag }};x86
@@ -74,17 +75,58 @@ jobs:
 
       - name: Create the Android TV AVD (1080p)
         run: |
-          AVDM="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
-          echo no | "$AVDM" create avd -n "$AVD_NAME" -k "$TV_IMAGE" -d tv_1080p --force \
-            || echo no | "$AVDM" create avd -n "$AVD_NAME" -k "$TV_IMAGE" --force
-          CFG="$HOME/.android/avd/$AVD_NAME.avd/config.ini"
-          {
-            echo "hw.lcd.width=1920"
-            echo "hw.lcd.height=1080"
-            echo "hw.lcd.density=320"
-            echo "hw.device.name=Android TV (1080p)"
-          } >> "$CFG"
-          cat "$CFG"
+          # Written by hand instead of avdmanager: the runner image's Android
+          # env vars make avdmanager write to unexpected places / fail silently.
+          IMGDIR="$ANDROID_HOME/$(echo "${TV_IMAGE//;//}")"
+          if [ ! -d "$IMGDIR" ]; then
+            echo "::error::Image directory not found: $IMGDIR"
+            ls "$ANDROID_HOME/system-images" || true
+            exit 1
+          fi
+          mkdir -p "$ANDROID_AVD_HOME/$AVD_NAME.avd"
+          if [ -f "$IMGDIR/userdata.img" ]; then
+            cp "$IMGDIR/userdata.img" "$ANDROID_AVD_HOME/$AVD_NAME.avd/userdata.img"
+          else
+            echo "(no userdata.img in image package - emulator will create one)"
+          fi
+          cat > "$ANDROID_AVD_HOME/$AVD_NAME.ini" <<EOF
+          avd.ini.encoding=UTF-8
+          path=$ANDROID_AVD_HOME/$AVD_NAME.avd
+          path.rel=avd/$AVD_NAME.avd
+          target=android-${{ inputs.api_level }}
+          EOF
+          cat > "$ANDROID_AVD_HOME/$AVD_NAME.avd/config.ini" <<EOF
+          avd.ini.encoding=UTF-8
+          abi.type=x86
+          hw.cpu.arch=x86
+          hw.cpu.ncore=2
+          hw.ramSize=2048
+          hw.device.name=Android TV (1080p)
+          hw.device.manufacturer=Google
+          hw.dPad=yes
+          hw.keyboard=yes
+          hw.mainKeys=no
+          hw.lcd.density=320
+          hw.lcd.depth=32
+          hw.lcd.height=1080
+          hw.lcd.width=1920
+          hw.lcd.vsync=60
+          disk.dataPartition.size=2G
+          disk.cachePartition.size=66MB
+          sdcard.size=512M
+          hw.sdCard=yes
+          hw.audioInput=yes
+          hw.audioOutput=yes
+          hw.gpu.enabled=yes
+          hw.gpu.mode=auto
+          tag.id=${{ inputs.tv_tag }}
+          tag.display=Android TV
+          image.sysdir.1=${TV_IMAGE//;//}/
+          vm.heapSize=228M
+          EOF
+          echo "--- AVD created at $ANDROID_AVD_HOME ---"
+          ls -la "$ANDROID_AVD_HOME" "$ANDROID_AVD_HOME/$AVD_NAME.avd"
+          cat "$ANDROID_AVD_HOME/$AVD_NAME.avd/config.ini"
 
       - name: Start mitmweb HTTP(S) capture proxy
         run: |

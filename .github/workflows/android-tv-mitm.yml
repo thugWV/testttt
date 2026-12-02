@@ -119,7 +119,7 @@ jobs:
           hw.audioInput=yes
           hw.audioOutput=yes
           hw.gpu.enabled=yes
-          hw.gpu.mode=auto
+          hw.gpu.mode=swiftshader_indirect
           tag.id=${{ inputs.tv_tag }}
           tag.display=Android TV
           image.sysdir.1=${TV_IMAGE//;//}/
@@ -318,7 +318,7 @@ jobs:
           export ADB_VENDOR_KEYS="$HOME/.android/adbkey.pub"
           # start Xvfb/openbox only if not already running (phase 2 reuses them)
           if ! pgrep -x Xvfb >/dev/null; then
-            Xvfb :99 -screen 0 2000x1200x24 -nolisten tcp &
+            Xvfb :99 -screen 0 2000x1200x24 -nolisten tcp -ac +extension GLX +render -noreset &
             sleep 2
           fi
           if ! pgrep -x openbox >/dev/null; then
@@ -333,7 +333,7 @@ jobs:
           [ "${2:-}" = "nowipe" ] && WIPE=""
           nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
             -writable-system -no-snapshot $WIPE -no-audio -no-boot-anim -no-metrics \
-            -gpu swiftshader_indirect -memory 2048 -port 5554 -show-kernel \
+            -gpu swiftshader_indirect -feature -Vulkan -memory 2048 -port 5554 -show-kernel \
             -prop ro.debuggable=1 -prop ro.secure=0 -selinux permissive \
             -netdelay none -netspeed full \
             > "$LOG" 2>&1 &
@@ -624,11 +624,13 @@ jobs:
           #!/bin/bash
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           adb -s emulator-5554 shell svc power stayon true >/dev/null 2>&1 || true
+          adb -s emulator-5554 shell settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
           adb -s emulator-5554 shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
           adb -s emulator-5554 shell settings put global screen_off_timeout 2147483647 >/dev/null 2>&1 || true
           adb -s emulator-5554 shell settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
           adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-          echo "tv_tune: keep-awake applied (stayon + no screen timeout + no screensaver + WAKEUP)"
+          adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+          echo "tv_tune: keep-awake applied (stayon + plugged-in-stay-on + no timeout + no screensaver + WAKEUP + HOME)"
           EOS
           chmod +x /tmp/tv_tune.sh
           bash /tmp/tv_tune.sh
@@ -699,6 +701,217 @@ jobs:
           sleep 3
           curl -s -o /dev/null -w 'noVNC local check: %{http_code}\n' http://localhost:6080/vnc.html
 
+      - name: Screen evidence + adb screencap web viewer (X11-free GUI)
+        run: |
+          sudo apt-get install -y -qq imagemagick x11-apps >/dev/null
+          python3 -m pip install --quiet pillow
+          # public key: only people holding the URL can watch / send input
+          TV_VIEWER_KEY="$(openssl rand -hex 12)"
+          echo "TV_VIEWER_KEY=$TV_VIEWER_KEY" >> "$GITHUB_ENV"
+          mkdir -p /home/runner/screen-evidence
+          # ---- tiny screencap viewer: streams the REAL guest framebuffer over
+          # adb (screencap -> JPEG, ~1 fps) and maps browser clicks/buttons to
+          # adb input. It never touches X11/GL, so it keeps working even when
+          # the emulator window on Xvfb renders black for the VNC stream.
+          cat > /tmp/tv_screen_server.py <<'PYEOF'
+          #!/usr/bin/env python3
+          import io
+          import json
+          import os
+          import subprocess
+          import threading
+          import time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          ADB = os.environ.get("ANDROID_HOME", "/home/runner/android-tv-sdk") + "/platform-tools/adb"
+          SERIAL = "emulator-5554"
+          PORT = 6090
+          KEY = os.environ["TV_VIEWER_KEY"]
+
+          _lock = threading.Lock()
+          _frame = {"jpeg": None, "ts": 0.0}
+
+          PAGE = """<!doctype html>
+          <html><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Android TV viewer</title>
+          <style>
+          body{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:8px;text-align:center}
+          #screen{width:100%;max-width:960px;border:1px solid #444;background:#000;display:block;margin:0 auto;cursor:crosshair}
+          button{margin:3px;padding:8px 12px;background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:6px;font-size:15px}
+          button:active{background:#666}
+          #txt{width:55%;max-width:420px;padding:8px;font-size:15px;background:#222;color:#eee;border:1px solid #555}
+          #status{font-size:12px;color:#888;margin:4px}
+          h3{margin:6px 0}
+          </style></head><body>
+          <h3>Android TV - live screen + remote</h3>
+          <img id="screen" src="/screen.jpg?key=__KEY__" alt="screen">
+          <div id="status">connecting...</div>
+          <div>
+          <button onclick="key(26)">Power</button>
+          <button onclick="key(4)">Back</button>
+          <button onclick="key(3)">Home</button>
+          <button onclick="key(187)">Recents</button>
+          <button onclick="key(24)">Vol +</button>
+          <button onclick="key(25)">Vol -</button>
+          <button onclick="key(82)">Menu</button>
+          </div>
+          <div>
+          <button onclick="key(19)">Up</button>
+          <button onclick="key(21)">Left</button>
+          <button onclick="key(23)">OK</button>
+          <button onclick="key(22)">Right</button>
+          <button onclick="key(20)">Down</button>
+          </div>
+          <div style="margin:8px">
+          <input id="txt" placeholder="type text then press Enter">
+          <button onclick="sendText()">Send text</button>
+          </div>
+          <script>
+          var K="__KEY__";
+          var img=document.getElementById("screen"), st=document.getElementById("status");
+          function refresh(){
+            fetch("/screen.jpg?key="+K,{cache:"no-store"}).then(function(r){
+              if(r.ok){return r.blob().then(function(b){img.src=URL.createObjectURL(b);st.textContent="live - "+new Date().toLocaleTimeString();});}
+              st.textContent="waiting for first frame (HTTP "+r.status+")";
+            }).catch(function(e){st.textContent="error "+e;});
+          }
+          setInterval(refresh,1000);refresh();
+          img.addEventListener("click",function(e){
+            var r=img.getBoundingClientRect();
+            if(!img.naturalWidth)return;
+            var x=Math.round((e.clientX-r.left)*1920/img.naturalWidth);
+            var y=Math.round((e.clientY-r.top)*1080/img.naturalHeight);
+            post({type:"tap",x:x,y:y});
+          });
+          function key(c){post({type:"key",code:c});}
+          function sendText(){var t=document.getElementById("txt").value;if(!t)return;post({type:"text",text:t.split(" ").join("%s")});document.getElementById("txt").value="";}
+          function post(o){fetch("/input?key="+K,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)}).catch(function(){});}
+          </script>
+          </body></html>"""
+
+          def refresh_loop():
+              while True:
+                  t0 = time.time()
+                  try:
+                      p = subprocess.run([ADB, "-s", SERIAL, "exec-out", "screencap", "-p"],
+                                         capture_output=True, timeout=25)
+                      if p.returncode == 0 and len(p.stdout) > 1000:
+                          from PIL import Image
+                          im = Image.open(io.BytesIO(p.stdout)).convert("RGB")
+                          if im.width > 960:
+                              im = im.resize((960, round(im.height * 960 / im.width)), Image.LANCZOS)
+                          buf = io.BytesIO()
+                          im.save(buf, "JPEG", quality=70)
+                          with _lock:
+                              _frame["jpeg"] = buf.getvalue()
+                              _frame["ts"] = time.time()
+                      else:
+                          print("screencap failed rc=%s len=%s" % (p.returncode, len(p.stdout)), flush=True)
+                  except Exception as e:
+                      print("refresh error:", e, flush=True)
+                  time.sleep(max(0.1, 1.0 - (time.time() - t0)))
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+
+              def _send(self, code, body, ctype):
+                  self.send_response(code)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Cache-Control", "no-store")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def _auth(self, qs):
+                  if "key=" + KEY in (qs or ""):
+                      return True
+                  self._send(401, b"unauthorized - append ?key=<TV viewer key from the job summary>", "text/plain")
+                  return False
+
+              def do_GET(self):
+                  path, _, qs = self.path.partition("?")
+                  if path == "/screen.jpg":
+                      if not self._auth(qs):
+                          return
+                      with _lock:
+                          jpeg = _frame["jpeg"]
+                      if jpeg:
+                          self._send(200, jpeg, "image/jpeg")
+                      else:
+                          self._send(503, b"no frame yet", "text/plain")
+                  elif path in ("/", "/index.html"):
+                      if not self._auth(qs):
+                          return
+                      self._send(200, PAGE.replace("__KEY__", KEY).encode(), "text/html; charset=utf-8")
+                  else:
+                      self._send(404, b"not found", "text/plain")
+
+              def do_POST(self):
+                  path, _, qs = self.path.partition("?")
+                  if path != "/input" or not self._auth(qs):
+                      return
+                  try:
+                      n = int(self.headers.get("Content-Length") or 0)
+                      data = json.loads(self.rfile.read(n) or b"{}")
+                      kind = data["type"]
+                      if kind == "key":
+                          subprocess.run([ADB, "-s", SERIAL, "shell", "input", "keyevent", str(int(data["code"]))], timeout=20)
+                      elif kind == "tap":
+                          subprocess.run([ADB, "-s", SERIAL, "shell", "input", "tap", str(int(data["x"])), str(int(data["y"]))], timeout=20)
+                      elif kind == "swipe":
+                          subprocess.run([ADB, "-s", SERIAL, "shell", "input", "swipe",
+                                          str(int(data["x1"])), str(int(data["y1"])),
+                                          str(int(data["x2"])), str(int(data["y2"])), "200"], timeout=20)
+                      elif kind == "text":
+                          subprocess.run([ADB, "-s", SERIAL, "shell", "input", "text", data["text"]], timeout=20)
+                      else:
+                          self._send(400, b"unknown type", "text/plain")
+                          return
+                      self._send(200, b"ok", "text/plain")
+                  except Exception as e:
+                      self._send(500, str(e).encode(), "text/plain")
+
+          threading.Thread(target=refresh_loop, daemon=True).start()
+          print("tv_screen_server listening on 127.0.0.1:%d" % PORT, flush=True)
+          ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+          PYEOF
+          TV_VIEWER_KEY="$TV_VIEWER_KEY" nohup python3 /tmp/tv_screen_server.py > /tmp/tv_screen_server.log 2>&1 &
+          # ---- evidence: guest framebuffer vs what x11vnc actually streams ----
+          bash /tmp/tv_tune.sh >/dev/null 2>&1 || true
+          sleep 2
+          adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest.png || true
+          xwd -root -silent 2>/dev/null | convert xwd:- /home/runner/screen-evidence/x11.png || true
+          echo "--- screen evidence (mean luminance 0..255) ---"
+          for f in /home/runner/screen-evidence/*.png; do
+            identify -format '%f: %wx%h mean=%[fx:int(mean*255)] std=%[fx:int(standard_deviation*255)]\n' "$f" || true
+          done
+          GUEST_MEAN="$(convert /home/runner/screen-evidence/guest.png -colorspace Gray -format '%[fx:int(mean*255)]' info:- 2>/dev/null || echo '?')"
+          X11_MEAN="$(convert /home/runner/screen-evidence/x11.png -colorspace Gray -format '%[fx:int(mean*255)]' info:- 2>/dev/null || echo '?')"
+          echo "GUEST_MEAN=$GUEST_MEAN X11_MEAN=$X11_MEAN"
+          if [ "$GUEST_MEAN" != "?" ] && [ "$GUEST_MEAN" -lt 8 ]; then
+            echo "::warning::guest framebuffer itself is black - sending WAKEUP + HOME and re-capturing"
+            adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP || true
+            adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME || true
+            sleep 4
+            adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest-after-wake.png || true
+            identify -format 'guest-after-wake.png: mean=%[fx:int(mean*255)]\n' /home/runner/screen-evidence/guest-after-wake.png || true
+          fi
+          if [ "$X11_MEAN" != "?" ] && [ "$GUEST_MEAN" != "?" ] && [ "$GUEST_MEAN" -ge 20 ] && [ "$X11_MEAN" -lt 8 ]; then
+            echo "::warning::X11 framebuffer black while guest renders - noVNC will stay black, use the screencap viewer URL"
+          fi
+          echo "--- display / power state ---"
+          adb -s emulator-5554 shell dumpsys power 2>/dev/null | grep -E 'mWakefulness=|Display Power|mHoldingDisplaySuspendBlocker' | head -n 6 || true
+          adb -s emulator-5554 shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4 || true
+          echo "--- screencap viewer local check ---"
+          for i in 1 2 3 4 5 6; do
+            sleep 3
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:6090/screen.jpg?key=$TV_VIEWER_KEY" || true)"
+            echo "viewer /screen.jpg check #$i: HTTP $CODE (want 200)"
+            if [ "$CODE" = "200" ]; then break; fi
+          done
+
       - name: Create public URLs (cloudflared for web UIs, bore for raw TCP)
         run: |
           mkdir -p "$HOME/bin"
@@ -741,6 +954,9 @@ jobs:
           start_cf 8081 /tmp/cf-mitm.log
           MITM_URL="$(wait_cf_url 8081 /tmp/cf-mitm.log || true)"
           echo "MITM_URL=$MITM_URL"
+          start_cf 6090 /tmp/cf-viewer.log
+          VIEWER_URL="$(wait_cf_url 6090 /tmp/cf-viewer.log || true)"
+          echo "VIEWER_URL=$VIEWER_URL"
           # raw TCP: ADB port and the mitmproxy port. bore prints its assigned
           # public port in the LAST "bore.pub:<port>" mention of its log, so
           # grep with tail -n 1 (earlier mentions are the registrar address).
@@ -818,6 +1034,11 @@ jobs:
             MITM_URL="$(lhr_fallback 8081 /tmp/lhr-mitm.log || true)"
             echo "MITM_URL=$MITM_URL"
           fi
+          if [ -z "$VIEWER_URL" ]; then
+            echo "trycloudflare failed for the screencap viewer - falling back to localhost.run"
+            VIEWER_URL="$(lhr_fallback 6090 /tmp/lhr-viewer.log || true)"
+            echo "VIEWER_URL=$VIEWER_URL"
+          fi
           # End-to-end check THROUGH the public URLs (catches half-up tunnels)
           if [ -n "$GUI_URL" ]; then
             echo "public noVNC check: HTTP $(curl -s -m 20 -o /dev/null -w '%{http_code}' "$GUI_URL/vnc.html" || true) (want 200)"
@@ -825,19 +1046,24 @@ jobs:
           if [ -n "$MITM_URL" ]; then
             echo "public mitmweb check: HTTP $(curl -s -m 20 -o /dev/null -w '%{http_code}' "$MITM_URL/" || true) (403 = login page, good)"
           fi
+          if [ -n "$VIEWER_URL" ]; then
+            echo "public viewer check: HTTP $(curl -s -m 30 -o /dev/null -w '%{http_code}' "${VIEWER_URL}/screen.jpg?key=${TV_VIEWER_KEY}" || true) (200 = live frames)"
+          fi
           {
             echo "GUI_URL=$GUI_URL"
             echo "MITM_URL=$MITM_URL"
+            echo "VIEWER_URL=$VIEWER_URL"
             echo "ADB_EP=$ADB_EP"
             echo "PROXY_EP=$PROXY_EP"
           } >> "$GITHUB_ENV"
           MISSING=""
           if [ -z "$GUI_URL" ]; then MISSING="$MISSING noVNC-url"; fi
           if [ -z "$MITM_URL" ]; then MISSING="$MISSING mitmweb-url"; fi
+          if [ -z "$VIEWER_URL" ]; then MISSING="$MISSING viewer-url"; fi
           if [ -z "$ADB_EP" ]; then MISSING="$MISSING adb-endpoint"; fi
           if [ -n "$MISSING" ]; then
             echo "::error::Public endpoints failed to come up:$MISSING - tunnel log tails:"
-            tail -n 40 /tmp/cf-gui.log /tmp/cf-mitm.log /tmp/lhr-gui.log /tmp/lhr-mitm.log /tmp/bore-adb.log /tmp/bore-proxy.log 2>/dev/null || true
+            tail -n 40 /tmp/cf-gui.log /tmp/cf-mitm.log /tmp/cf-viewer.log /tmp/lhr-gui.log /tmp/lhr-mitm.log /tmp/lhr-viewer.log /tmp/bore-adb.log /tmp/bore-proxy.log 2>/dev/null || true
             exit 1
           fi
       - name: Connection summary
@@ -848,7 +1074,8 @@ jobs:
             echo
             echo "| Service | How to connect |"
             echo "|---|---|"
-            echo "| TV screen in your browser (noVNC) | ${GUI_URL}/vnc.html?autoconnect=true |"
+            echo "| TV screen in your browser (screencap viewer - always works, ~1 fps) | ${VIEWER_URL}/?key=${TV_VIEWER_KEY} |"
+            echo "| TV screen in your browser (noVNC - live emulator window; use the viewer if this stays black) | ${GUI_URL}/vnc.html?autoconnect=true |"
             echo "| VNC password | \`${VNC_PW}\` |"
             echo "| mitmweb capture UI | ${MITM_URL} (password: \`${MITM_WEB_PW}\`) |"
             if [ "${ADB_EP#bore.pub:}" != "$ADB_EP" ]; then
@@ -864,7 +1091,8 @@ jobs:
               echo "| Global HTTP(S) proxy for your own test device | unavailable this session (bore.pub unreachable; the emulator itself still proxies through 10.0.2.2:8080) |"
             fi
             echo
-            echo "Keyboard = TV remote: arrow keys move the D-pad, Enter = select, Esc = Back, Home = Home."
+            echo "Keyboard = TV remote: arrow keys move the D-pad, Enter = select, Esc = Back, Home = Home (noVNC page)."
+            echo "The screencap viewer streams the real device framebuffer over adb, so it is immune to X11/GPU rendering problems: click the picture to tap, use the buttons for D-pad/system keys, or type text into the box."
             echo "The mitmproxy CA is installed as a system certificate and the device-wide proxy is 10.0.2.2:8080, so app HTTP(S) traffic shows up in mitmweb."
             echo "Install apps to inspect with: \`adb -s emulator-5554 install app.apk\`."
             echo "All captured flows are also saved to \`capture.flows\` and uploaded as a job artifact when the session ends."
@@ -904,8 +1132,19 @@ jobs:
               FAILS=0
               # keep the screen awake and leave a heartbeat in the logs
               adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+              LUM="$(adb -s emulator-5554 exec-out screencap -p 2>/dev/null | convert png:- -colorspace Gray -format '%[fx:mean]' info:- 2>/dev/null || echo '?')"
+              if [ "$LUM" != "?" ] && awk "BEGIN{exit !($LUM < 0.04)}"; then
+                echo "$STAMP guest screen looks black (luma=$LUM) - sending HOME to the launcher"
+                adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+                LUM="$(adb -s emulator-5554 exec-out screencap -p 2>/dev/null | convert png:- -colorspace Gray -format '%[fx:mean]' info:- 2>/dev/null || echo '?')"
+              fi
               UP="$(timeout 15 adb -s emulator-5554 shell cat /proc/uptime 2>/dev/null | tr -d '\r' | cut -d' ' -f1 || true)"
-              echo "$STAMP session alive: boot_completed=1 settings=found, guest uptime=${UP:-?}s, recoveries=$RECOVERIES"
+              echo "$STAMP session alive: boot_completed=1 settings=found, guest uptime=${UP:-?}s, screen-luma=${LUM:-?}, recoveries=$RECOVERIES"
+              # refresh the evidence files roughly once an hour (final artifact keeps the newest)
+              if [ $((SECONDS % 3600)) -lt 300 ]; then
+                adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest-latest.png 2>/dev/null || true
+                xwd -root -silent 2>/dev/null | convert xwd:- /home/runner/screen-evidence/x11-latest.png 2>/dev/null || true
+              fi
             else
               FAILS=$((FAILS+1))
               echo "$STAMP WARNING: emulator unresponsive (failure #$FAILS)"
@@ -929,4 +1168,12 @@ jobs:
         with:
           name: capture-flows
           path: /home/runner/capture.flows
+          if-no-files-found: ignore
+
+      - name: Upload final screen evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-evidence-final
+          path: /home/runner/screen-evidence/
           if-no-files-found: ignore

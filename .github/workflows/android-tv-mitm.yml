@@ -606,39 +606,119 @@ jobs:
           curl -sSL "$BORE_URL" -o /tmp/bore.tgz
           tar -xzf /tmp/bore.tgz -C "$HOME/bin"
           chmod +x "$HOME/bin/bore"
-
-          # web GUI (noVNC) and mitmweb UI -> public HTTPS URLs
-          nohup "$HOME/bin/cloudflared" tunnel --url http://localhost:6080 --protocol http2 --no-autoupdate > /tmp/cf-gui.log 2>&1 &
-          nohup "$HOME/bin/cloudflared" tunnel --url http://localhost:8081 --protocol http2 --no-autoupdate > /tmp/cf-mitm.log 2>&1 &
-          # raw TCP: ADB port and the mitmproxy port
-          nohup "$HOME/bin/bore" local 5555 --to bore.pub > /tmp/bore-adb.log 2>&1 &
-          nohup "$HOME/bin/bore" local 8080 --to bore.pub > /tmp/bore-proxy.log 2>&1 &
-
-          GUI_URL=""
-          MITM_URL=""
+          CF="$HOME/bin/cloudflared"
+          # Quick-tunnel registration on api.trycloudflare.com is occasionally
+          # rate-limited or 5xx-ed, especially with two registrations launched
+          # at the same time from one runner IP. So: register the noVNC tunnel
+          # first, and if cloudflared dies without handing out a URL, restart
+          # it. The mitmweb tunnel is registered only AFTER noVNC has a URL.
+          start_cf () {  # $1 = local port, $2 = log file
+            nohup "$CF" tunnel --url "http://localhost:$1" --protocol http2 --no-autoupdate > "$2" 2>&1 &
+          }
+          wait_cf_url () {  # $1 = local port, $2 = log file; echoes the URL
+            local PORT="$1" LOG="$2" URL="" i
+            for i in $(seq 1 24); do
+              sleep 5
+              URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG" 2>/dev/null | head -n 1 || true)"
+              if [ -n "$URL" ]; then echo "$URL"; return 0; fi
+              if ! pgrep -f "cloudflared tunnel --url http://localhost:$PORT" >/dev/null; then
+                echo "cloudflared :$PORT died without a URL (round $i) - log tail:" >&2
+                tail -n 8 "$LOG" >&2 2>/dev/null || true
+                start_cf "$PORT" "$LOG"
+              fi
+            done
+            echo "$URL"
+            return 1
+          }
+          start_cf 6080 /tmp/cf-gui.log
+          GUI_URL="$(wait_cf_url 6080 /tmp/cf-gui.log || true)"
+          echo "GUI_URL=$GUI_URL"
+          start_cf 8081 /tmp/cf-mitm.log
+          MITM_URL="$(wait_cf_url 8081 /tmp/cf-mitm.log || true)"
+          echo "MITM_URL=$MITM_URL"
+          # raw TCP: ADB port and the mitmproxy port. bore prints its assigned
+          # public port in the LAST "bore.pub:<port>" mention of its log, so
+          # grep with tail -n 1 (earlier mentions are the registrar address).
+          start_bore () {  # $1 = local port, $2 = log file
+            nohup "$HOME/bin/bore" local "$1" --to bore.pub > "$2" 2>&1 &
+          }
+          start_bore 5555 /tmp/bore-adb.log
+          start_bore 8080 /tmp/bore-proxy.log
           ADB_EP=""
           PROXY_EP=""
-          for i in $(seq 1 45); do
-            sleep 2
-            if [ -z "$GUI_URL" ]; then  GUI_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-gui.log | head -n 1 || true)"; fi
-            if [ -z "$MITM_URL" ]; then MITM_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-mitm.log | head -n 1 || true)"; fi
-            if [ -z "$ADB_EP" ]; then   ADB_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-adb.log | head -n 1 || true)"; fi
-            if [ -z "$PROXY_EP" ]; then PROXY_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-proxy.log | head -n 1 || true)"; fi
-            if [ -n "$GUI_URL" ] && [ -n "$MITM_URL" ] && [ -n "$ADB_EP" ] && [ -n "$PROXY_EP" ]; then break; fi
+          for i in $(seq 1 24); do
+            sleep 5
+            if [ -z "$ADB_EP" ]; then
+              ADB_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-adb.log 2>/dev/null | tail -n 1 || true)"
+            fi
+            if [ -z "$PROXY_EP" ]; then
+              PROXY_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-proxy.log 2>/dev/null | tail -n 1 || true)"
+            fi
+            if [ -n "$ADB_EP" ] && [ -n "$PROXY_EP" ]; then break; fi
+            if [ -z "$ADB_EP" ] && ! pgrep -f "bore local 5555" >/dev/null; then
+              echo "bore 5555 died without a port - log tail:" >&2
+              tail -n 8 /tmp/bore-adb.log >&2 2>/dev/null || true
+              start_bore 5555 /tmp/bore-adb.log
+            fi
+            if [ -z "$PROXY_EP" ] && ! pgrep -f "bore local 8080" >/dev/null; then
+              echo "bore 8080 died without a port - log tail:" >&2
+              tail -n 8 /tmp/bore-proxy.log >&2 2>/dev/null || true
+              start_bore 8080 /tmp/bore-proxy.log
+            fi
           done
+          echo "ADB_EP=$ADB_EP"
+          echo "PROXY_EP=$PROXY_EP"
+          # Last-resort fallback for the web GUIs: anonymous localhost.run SSH
+          # tunnel (no account, supports websockets, so noVNC still works).
+          lhr_fallback () {  # $1 = local port, $2 = log file; echoes the URL
+            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
+              -R 80:localhost:"$1" nokey@localhost.run > "$2" 2>&1 &
+            local URL="" i
+            for i in $(seq 1 8); do
+              sleep 5
+              URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.lhr\.life' "$2" 2>/dev/null | head -n 1 || true)"
+              if [ -n "$URL" ]; then echo "$URL"; return 0; fi
+            done
+            echo ""
+            return 1
+          }
+          if [ -z "$GUI_URL" ]; then
+            echo "trycloudflare failed for noVNC - falling back to localhost.run"
+            GUI_URL="$(lhr_fallback 6080 /tmp/lhr-gui.log || true)"
+            echo "GUI_URL=$GUI_URL"
+          fi
+          if [ -z "$MITM_URL" ]; then
+            echo "trycloudflare failed for mitmweb - falling back to localhost.run"
+            MITM_URL="$(lhr_fallback 8081 /tmp/lhr-mitm.log || true)"
+            echo "MITM_URL=$MITM_URL"
+          fi
+          # End-to-end check THROUGH the public URLs (catches half-up tunnels)
+          if [ -n "$GUI_URL" ]; then
+            echo "public noVNC check: HTTP $(curl -s -m 20 -o /dev/null -w '%{http_code}' "$GUI_URL/vnc.html" || true) (want 200)"
+          fi
+          if [ -n "$MITM_URL" ]; then
+            echo "public mitmweb check: HTTP $(curl -s -m 20 -o /dev/null -w '%{http_code}' "$MITM_URL/" || true) (403 = login page, good)"
+          fi
           {
             echo "GUI_URL=$GUI_URL"
             echo "MITM_URL=$MITM_URL"
             echo "ADB_EP=$ADB_EP"
             echo "PROXY_EP=$PROXY_EP"
           } >> "$GITHUB_ENV"
-          if [ -z "$GUI_URL" ] || [ -z "$ADB_EP" ]; then
-            echo "::warning::Some tunnels did not come up - check the tunnel logs"
-            tail -n 30 /tmp/cf-gui.log /tmp/cf-mitm.log /tmp/bore-adb.log /tmp/bore-proxy.log || true
+          MISSING=""
+          if [ -z "$GUI_URL" ]; then MISSING="$MISSING noVNC-url"; fi
+          if [ -z "$MITM_URL" ]; then MISSING="$MISSING mitmweb-url"; fi
+          if [ -z "$ADB_EP" ]; then MISSING="$MISSING adb-endpoint"; fi
+          if [ -n "$MISSING" ]; then
+            echo "::error::Public endpoints failed to come up:$MISSING - tunnel log tails:"
+            tail -n 40 /tmp/cf-gui.log /tmp/cf-mitm.log /tmp/lhr-gui.log /tmp/lhr-mitm.log /tmp/bore-adb.log /tmp/bore-proxy.log 2>/dev/null || true
+            exit 1
           fi
-
       - name: Connection summary
         run: |
+          SUMMARY=/home/runner/connection-info.md
+          PROXY_CELL="${PROXY_EP:-unavailable (bore tunnel failed; the emulator itself still proxies through 10.0.2.2:8080)}"
           {
             echo "# Android TV session is live"
             echo
@@ -648,7 +728,7 @@ jobs:
             echo "| VNC password | \`${VNC_PW}\` |"
             echo "| mitmweb capture UI | ${MITM_URL} (password: \`${MITM_WEB_PW}\`) |"
             echo "| ADB | \`adb connect ${ADB_EP}\` |"
-            echo "| Global HTTP(S) proxy for your own test device | ${PROXY_EP} |"
+            echo "| Global HTTP(S) proxy for your own test device | ${PROXY_CELL} |"
             echo
             echo "Keyboard = TV remote: arrow keys move the D-pad, Enter = select, Esc = Back, Home = Home."
             echo "The mitmproxy CA is installed as a system certificate and the device-wide proxy is 10.0.2.2:8080, so app HTTP(S) traffic shows up in mitmweb."
@@ -656,9 +736,17 @@ jobs:
             echo "All captured flows are also saved to \`capture.flows\` and uploaded as a job artifact when the session ends."
             echo
             echo "If \`adb connect\` from your machine shows *unauthorized*, accept the debugging dialog on the TV screen via the browser GUI."
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat "$GITHUB_STEP_SUMMARY"
+          } > "$SUMMARY"
+          cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+          cat "$SUMMARY"
 
+      - name: Upload connection info (downloadable while the session is live)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: connection-info
+          path: /home/runner/connection-info.md
+          if-no-files-found: ignore
       - name: Keep session alive
         env:
           RUN_MINUTES: ${{ inputs.run_minutes }}

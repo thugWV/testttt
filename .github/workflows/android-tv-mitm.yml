@@ -271,15 +271,23 @@ jobs:
           echo "mitmweb binary: $MITMWEB_BIN"
           MITM_WEB_PW="$(openssl rand -hex 8)"
           echo "MITM_WEB_PW=$MITM_WEB_PW" >> "$GITHUB_ENV"
+          # restartable launcher (the session health monitor re-runs this if
+          # mitmweb ever dies, so the same tunnel/password keep working)
+          cat > /tmp/start_mitmweb.sh <<EOS
+          #!/bin/bash
+          # auto-generated; restarts mitmweb with this session's fixed password
           nohup "$MITMWEB_BIN" \
             --listen-host 0.0.0.0 --listen-port 8080 \
             --web-host 127.0.0.1 --web-port 8081 \
-            --set web_password="$MITM_WEB_PW" \
+            --set web_password=$MITM_WEB_PW \
             --set web_open_browser=false \
             --set block_global=false \
             --set confdir="$HOME/.mitmproxy" \
             --set save_stream_file="$HOME/capture.flows" \
-            > /tmp/mitmweb.log 2>&1 &
+            >> /tmp/mitmweb.log 2>&1 &
+          EOS
+          chmod +x /tmp/start_mitmweb.sh
+          bash /tmp/start_mitmweb.sh
           sleep 10
           ls -l "$HOME/.mitmproxy/" || true
           if [ ! -s "$HOME/.mitmproxy/mitmproxy-ca-cert.cer" ]; then
@@ -318,8 +326,13 @@ jobs:
           fi
           echo "=== qemu shared libraries still missing (must be empty) ==="
           ldd "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64" 2>/dev/null | grep "not found" || true
+          # phase 1/2 pass no second argument (full wipe); the session health
+          # monitor passes "nowipe" so installed apps and settings survive an
+          # automatic recovery reboot.
+          WIPE="-wipe-data"
+          [ "${2:-}" = "nowipe" ] && WIPE=""
           nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
-            -writable-system -no-snapshot -wipe-data -no-audio -no-boot-anim -no-metrics \
+            -writable-system -no-snapshot $WIPE -no-audio -no-boot-anim -no-metrics \
             -gpu swiftshader_indirect -memory 2048 -port 5554 -show-kernel \
             -prop ro.debuggable=1 -prop ro.secure=0 -selinux permissive \
             -netdelay none -netspeed full \
@@ -573,6 +586,62 @@ jobs:
           if [ "$PROXY_OK" != "1" ]; then
             echo "::warning::could not set the device-wide http_proxy automatically. Set it manually in the TV GUI (Settings > Network) or via: adb shell settings put global http_proxy 10.0.2.2:8080"
           fi
+          # ---- keep the TV awake (fixes the 'blank screen' in the browser GUI) ----
+          # An idle TV turns the screen off and then suspends - the Xvfb
+          # framebuffer freezes and the browser GUI shows a dead black screen.
+          # The emulator is always "plugged in", so 'svc power stayon' keeps the
+          # screen on; a huge screen_off_timeout plus a disabled screensaver
+          # cover the remaining paths.
+          cat > /tmp/tv_tune.sh <<'EOS'
+          #!/bin/bash
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          adb -s emulator-5554 shell svc power stayon true >/dev/null 2>&1 || true
+          adb -s emulator-5554 shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+          adb -s emulator-5554 shell settings put global screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+          adb -s emulator-5554 shell settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
+          adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+          echo "tv_tune: keep-awake applied (stayon + no screen timeout + no screensaver + WAKEUP)"
+          EOS
+          chmod +x /tmp/tv_tune.sh
+          bash /tmp/tv_tune.sh
+          echo "$HASH" > /tmp/ca-hash.txt
+          # ---- automatic recovery used by the session health monitor ----
+          # Reboots a dead emulator and re-applies root/CA/proxy/keep-awake.
+          # Xvfb, x11vnc, websockify, mitmweb and all tunnels stay untouched,
+          # so the public URLs printed in the summary remain valid.
+          cat > /tmp/recover_emulator.sh <<'EOS'
+          #!/bin/bash
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          echo "recovery: stopping the old emulator"
+          adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+          for i in $(seq 1 24); do
+            pgrep -f qemu-system >/dev/null || break
+            sleep 5
+          done
+          pkill -f qemu-system >/dev/null 2>&1 || true
+          sleep 3
+          echo "recovery: booting the emulator again (userdata kept)"
+          /tmp/boot_emulator.sh /tmp/emulator-recovery.log nowipe || exit 1
+          for i in $(seq 1 10); do adb -s emulator-5554 root >/dev/null 2>&1 || true; sleep 3; done
+          adb -s emulator-5554 wait-for-device
+          sleep 5
+          CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
+          HASH="$(cat /tmp/ca-hash.txt 2>/dev/null || true)"
+          if [ -s "$CERT" ] && [ -n "$HASH" ]; then
+            adb -s emulator-5554 push "$CERT" /data/local/tmp/mitm-ca.pem >/dev/null 2>&1 || true
+            adb -s emulator-5554 push /tmp/install-ca.sh /data/local/tmp/install-ca.sh >/dev/null 2>&1 || true
+            adb -s emulator-5554 remount >/dev/null 2>&1 || true
+            adb -s emulator-5554 shell sh /data/local/tmp/install-ca.sh "$HASH" 2>&1 | tail -n 3 || true
+          fi
+          for i in $(seq 1 6); do
+            adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080 >/dev/null 2>&1 && break
+            sleep 5
+          done
+          bash /tmp/tv_tune.sh || true
+          echo "recovery finished at $(date -u '+%Y-%m-%d %H:%M:%S')"
+          EOS
+          chmod +x /tmp/recover_emulator.sh
+          echo "health monitor + auto-recovery scripts ready"
           # block QUIC/UDP 443 so apps cannot bypass the HTTP proxy
           sudo iptables -A OUTPUT -p udp --dport 443 -j DROP || true
           # nudge some device traffic through the proxy so the capture is not empty
@@ -776,7 +845,7 @@ jobs:
           name: connection-info
           path: /home/runner/connection-info.md
           if-no-files-found: ignore
-      - name: Keep session alive
+      - name: Keep session alive (health monitor + auto-recovery)
         env:
           RUN_MINUTES: ${{ inputs.run_minutes }}
         run: |
@@ -785,10 +854,34 @@ jobs:
           if [ "$MIN" -gt 300 ]; then MIN=300; fi
           if [ "$MIN" -lt 5 ]; then MIN=5; fi
           echo "Keeping the session alive for $MIN minutes..."
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           END=$(( $(date +%s) + MIN * 60 ))
+          FAILS=0
+          RECOVERIES=0
           while [ "$(date +%s)" -lt "$END" ]; do
             sleep 300
-            echo "[$(date -u '+%Y-%m-%d %H:%M:%S')] session still alive"
+            STAMP="[$(date -u '+%Y-%m-%d %H:%M:%S')]"
+            adb start-server >/dev/null 2>&1 || true
+            if adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' | grep -q '^1$'; then
+              FAILS=0
+              # keep the screen awake and leave a heartbeat in the logs
+              adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+              UP="$(adb -s emulator-5554 shell cat /proc/uptime 2>/dev/null | tr -d '\r' | cut -d' ' -f1 || true)"
+              echo "$STAMP session alive: boot_completed=1, guest uptime=${UP:-?}s, recoveries=$RECOVERIES"
+            else
+              FAILS=$((FAILS+1))
+              echo "$STAMP WARNING: emulator unresponsive (failure #$FAILS)"
+              if [ "$FAILS" -ge 2 ]; then
+                RECOVERIES=$((RECOVERIES+1))
+                echo "$STAMP emulator is dead - running automatic recovery (recovery #$RECOVERIES)"
+                bash /tmp/recover_emulator.sh || true
+                FAILS=0
+              fi
+            fi
+            if ! pgrep -f "mitmweb" >/dev/null; then
+              echo "$STAMP mitmweb died - restarting it"
+              bash /tmp/start_mitmweb.sh || true
+            fi
           done
           echo "Session time is up."
 

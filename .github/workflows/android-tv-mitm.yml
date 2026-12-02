@@ -135,12 +135,13 @@ jobs:
           sudo apt-get install -y -qq cpio gzip lz4 >/dev/null
           IMGDIR="$ANDROID_HOME/$(echo "${TV_IMAGE//;//}")"
           RD="$IMGDIR/ramdisk.img"
+          SYS="$IMGDIR/system.img"
           echo "image dir: $IMGDIR"
           ls -la "$IMGDIR"
           echo "--- VerifiedBootParams.textproto (informational) ---"
           cat "$IMGDIR/VerifiedBootParams.textproto" 2>/dev/null || true
-          if [ ! -f "$RD" ]; then
-            echo "::error::ramdisk.img not found in the image dir (see listing above)"
+          if [ ! -f "$RD" ] || [ ! -f "$SYS" ]; then
+            echo "::error::ramdisk.img / system.img not found in the image dir (see listing above)"
             exit 1
           fi
           echo "--- ramdisk.img first bytes ---"
@@ -148,29 +149,77 @@ jobs:
           echo "--- image build.prop (ro.* flags) ---"
           grep -nE '^ro\.(debuggable|secure|build\.type)' "$IMGDIR/build.prop" 2>/dev/null || echo "(no ro.debuggable/ro.secure in image build.prop)"
           WORK="$(mktemp -d)"
-          # Files to append as an extra cpio archive. The GKI escape hatch
-          # (system/core/init/first_stage_init.cpp): if /force_debuggable
-          # exists, first-stage init copies /adb_debug.prop and
-          # /userdebug_plat_sepolicy.cil to /debug_ramdisk/, sets
-          # INIT_FORCE_DEBUGGABLE, and property loading + sepolicy compilation
-          # pick them up: ro.debuggable=1 overrides /system/build.prop (debug
-          # ramdisk props are read LAST) and the userdebug sepolicy defines
-          # the 'su' domain that adbd needs for setcon(u:r:su:s0) when running
-          # as root. Minimal su domain: permissive, so no allow rules needed.
+
+          # ==================================================================
+          # 1. Extract the image's REAL platform SELinux policy (CIL).
+          #    Run 46844125825 proved a hand-written minimal
+          #    userdebug_plat_sepolicy.cil cannot work: with /force_debuggable
+          #    present, init REPLACES the whole platform policy with the debug
+          #    file, so every type/role/attribute it references must already be
+          #    defined - secilc failed on "roletype" at line 2 and init aborted
+          #    into a reboot loop. The only valid debug policy is the image's
+          #    own /system/etc/selinux/plat_sepolicy.cil (read via debugfs,
+          #    system.img is never modified).
+          # ==================================================================
+          MAGIC="$(od -A n -t x1 -N 4 "$SYS" | tr -d ' \n')"
+          SYS_RAW="$SYS"
+          if [ "$MAGIC" = "ed26ff3a" ]; then
+            echo "system.img is a sparse image - converting with simg2img"
+            sudo apt-get install -y -qq android-sdk-libsparse-utils >/dev/null
+            simg2img "$SYS" /mnt/system-raw.img
+            SYS_RAW=/mnt/system-raw.img
+          else
+            echo "system.img magic $MAGIC - not sparse, using it directly with debugfs"
+          fi
+          echo "--- extracting /etc/selinux/plat_sepolicy.cil from system.img (read-only) ---"
+          debugfs -R 'cat /etc/selinux/plat_sepolicy.cil' "$SYS_RAW" 2>/dev/null \
+            | grep -v '^debugfs:' > /tmp/plat_sepolicy.cil || true
+          SIZE=$(stat -c%s /tmp/plat_sepolicy.cil 2>/dev/null || echo 0)
+          echo "extracted plat_sepolicy.cil: $SIZE bytes"
+          if [ "$SIZE" -lt 100000 ] || ! grep -q '(class ' /tmp/plat_sepolicy.cil || ! grep -q '(allow ' /tmp/plat_sepolicy.cil; then
+            echo "::error::could not extract plat_sepolicy.cil from system.img - listing /etc/selinux:"
+            debugfs -R 'ls -l /etc/selinux' "$SYS_RAW" 2>&1 | head -30 || true
+            exit 1
+          fi
+          echo "--- extracted policy head ---"
+          head -n 3 /tmp/plat_sepolicy.cil
+
+          # Append a minimal but VALID su domain. User builds strip the 'su'
+          # type from the policy, yet adbd's root mode calls
+          # setcon(u:r:su:s0) - when the context does not resolve, adbd drops
+          # back to uid 2000 (run 46842230779: "restarting adbd as root"
+          # followed by shell id). typepermissive keeps the domain open even
+          # if global permissive mode did not stick.
+          [ -n "$(tail -c 1 /tmp/plat_sepolicy.cil)" ] && echo >> /tmp/plat_sepolicy.cil
+          grep -q '(type su)' /tmp/plat_sepolicy.cil || echo '(type su)' >> /tmp/plat_sepolicy.cil
+          grep -q '(roletype r su)' /tmp/plat_sepolicy.cil || echo '(roletype r su)' >> /tmp/plat_sepolicy.cil
+          cat >> /tmp/plat_sepolicy.cil <<'CILEOF'
+          (typeattributeset domain (su))
+          (typepermissive su)
+          (allow adbd self (process (setcurrent)))
+          (allow adbd su (process (dyntransition)))
+          (allow su self (process (dyntransition setcurrent transition)))
+          CILEOF
+          echo "--- su-domain tail of the debug policy ---"
+          tail -n 8 /tmp/plat_sepolicy.cil
+
+          # ==================================================================
+          # 2. Files appended to the ramdisk as an extra cpio archive. The GKI
+          #    escape hatch (system/core/init/first_stage_init.cpp): if
+          #    /force_debuggable exists, first-stage init copies
+          #    /adb_debug.prop and /userdebug_plat_sepolicy.cil to
+          #    /debug_ramdisk/, sets INIT_FORCE_DEBUGGABLE, and property
+          #    loading + sepolicy compilation pick them up: ro.debuggable=1
+          #    overrides /system/build.prop (debug ramdisk props are read
+          #    LAST) and the policy above defines the su domain adbd needs to
+          #    stay root after "adb root".
+          # ==================================================================
           mkdir -p "$WORK/extra"
           : > "$WORK/extra/force_debuggable"
           printf 'ro.debuggable=1\nro.secure=0\nro.adb.secure=0\n' > "$WORK/extra/adb_debug.prop"
           printf 'ro.debuggable=1\nro.secure=0\n' > "$WORK/extra/default.prop"
-          cat > "$WORK/extra/userdebug_plat_sepolicy.cil" <<'CILEOF'
-          (type su)
-          (roletype object_r su)
-          (typeattributeset domain (su))
-          (typeattributeset coredomain (su))
-          (typeattributeset mlstrustedsubject (su))
-          (typepermissive su)
-          CILEOF
-          echo "--- extra userdebug_plat_sepolicy.cil ---"
-          cat "$WORK/extra/userdebug_plat_sepolicy.cil"
+          cp /tmp/plat_sepolicy.cil "$WORK/extra/userdebug_plat_sepolicy.cil"
+          ls -la "$WORK/extra"
           cat > /tmp/patch_ramdisk.py <<'PYEOF'
           import os
           import struct

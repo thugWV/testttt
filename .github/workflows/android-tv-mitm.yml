@@ -649,10 +649,10 @@ jobs:
           for i in $(seq 1 24); do
             sleep 5
             if [ -z "$ADB_EP" ]; then
-              ADB_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-adb.log 2>/dev/null | tail -n 1 || true)"
+              ADB_EP="$(grep -oE 'listening at bore\.pub:[0-9]+' /tmp/bore-adb.log 2>/dev/null | grep -oE 'bore\.pub:[0-9]+' | tail -n 1 || true)"
             fi
             if [ -z "$PROXY_EP" ]; then
-              PROXY_EP="$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore-proxy.log 2>/dev/null | tail -n 1 || true)"
+              PROXY_EP="$(grep -oE 'listening at bore\.pub:[0-9]+' /tmp/bore-proxy.log 2>/dev/null | grep -oE 'bore\.pub:[0-9]+' | tail -n 1 || true)"
             fi
             if [ -n "$ADB_EP" ] && [ -n "$PROXY_EP" ]; then break; fi
             if [ -z "$ADB_EP" ] && ! pgrep -f "bore local 5555" >/dev/null; then
@@ -668,6 +668,26 @@ jobs:
           done
           echo "ADB_EP=$ADB_EP"
           echo "PROXY_EP=$PROXY_EP"
+          # If bore.pub is unreachable (it times out periodically and its
+          # error lines mention the CONTROL port bore.pub:7835 - never treat
+          # that as an endpoint), fall back to a cloudflared TCP quick tunnel
+          # for ADB. Client side: cloudflared access tcp --hostname <host>
+          # --url localhost:5555 && adb connect localhost:5555
+          if [ -z "$ADB_EP" ]; then
+            echo "bore.pub unreachable - starting cloudflared TCP tunnel for ADB"
+            nohup "$CF" tunnel --url tcp://localhost:5555 --protocol http2 --no-autoupdate > /tmp/cf-adb.log 2>&1 &
+            for i in $(seq 1 24); do
+              sleep 5
+              CF_ADB_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-adb.log 2>/dev/null | head -n 1 || true)"
+              if [ -n "$CF_ADB_URL" ]; then break; fi
+              if ! pgrep -f "cloudflared tunnel --url tcp://localhost:5555" >/dev/null; then
+                echo "cloudflared tcp :5555 died without a URL (round $i) - restarting" >&2
+                nohup "$CF" tunnel --url tcp://localhost:5555 --protocol http2 --no-autoupdate > /tmp/cf-adb.log 2>&1 &
+              fi
+            done
+            if [ -n "$CF_ADB_URL" ]; then ADB_EP="${CF_ADB_URL#https://}"; fi
+            echo "ADB_EP=$ADB_EP"
+          fi
           # Last-resort fallback for the web GUIs: anonymous localhost.run SSH
           # tunnel (no account, supports websockets, so noVNC still works).
           lhr_fallback () {  # $1 = local port, $2 = log file; echoes the URL
@@ -718,7 +738,6 @@ jobs:
       - name: Connection summary
         run: |
           SUMMARY=/home/runner/connection-info.md
-          PROXY_CELL="${PROXY_EP:-unavailable (bore tunnel failed; the emulator itself still proxies through 10.0.2.2:8080)}"
           {
             echo "# Android TV session is live"
             echo
@@ -727,8 +746,18 @@ jobs:
             echo "| TV screen in your browser (noVNC) | ${GUI_URL}/vnc.html?autoconnect=true |"
             echo "| VNC password | \`${VNC_PW}\` |"
             echo "| mitmweb capture UI | ${MITM_URL} (password: \`${MITM_WEB_PW}\`) |"
-            echo "| ADB | \`adb connect ${ADB_EP}\` |"
-            echo "| Global HTTP(S) proxy for your own test device | ${PROXY_CELL} |"
+            if [ "${ADB_EP#bore.pub:}" != "$ADB_EP" ]; then
+              echo "| ADB | \`adb connect ${ADB_EP}\` |"
+            elif [ -n "$ADB_EP" ]; then
+              echo "| ADB (bore.pub down; cloudflared TCP tunnel) | locally run \`cloudflared access tcp --hostname ${ADB_EP#https://} --url localhost:5555\`, then \`adb connect localhost:5555\` |"
+            else
+              echo "| ADB | unavailable this session (bore.pub unreachable) |"
+            fi
+            if [ -n "$PROXY_EP" ]; then
+              echo "| Global HTTP(S) proxy for your own test device | ${PROXY_EP} |"
+            else
+              echo "| Global HTTP(S) proxy for your own test device | unavailable this session (bore.pub unreachable; the emulator itself still proxies through 10.0.2.2:8080) |"
+            fi
             echo
             echo "Keyboard = TV remote: arrow keys move the D-pad, Enter = select, Esc = Back, Home = Home."
             echo "The mitmproxy CA is installed as a system certificate and the device-wide proxy is 10.0.2.2:8080, so app HTTP(S) traffic shows up in mitmweb."

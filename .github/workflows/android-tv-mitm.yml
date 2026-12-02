@@ -154,14 +154,39 @@ jobs:
           import struct
           import subprocess
           import sys
+          import zlib
 
           path, work = sys.argv[1], sys.argv[2]
           data = open(path, 'rb').read()
           print(f'ramdisk size: {len(data)}, first bytes: {data[:32].hex()}')
 
+          LZ4_LEGACY_MAGIC = 0x184C2102  # LE bytes: 02 21 4c 18
+
+          def scan_lz4_legacy(buf, off):
+              # Kernel rule (lib/decompress_unlz4.c): a 4-byte block size of 0
+              # ends the segment; embedded magic values are skipped. Anything
+              # after the terminator belongs to the NEXT ramdisk segment
+              # (vendor ramdisk with the first-stage fstab!) and must survive.
+              assert struct.unpack_from('<I', buf, off)[0] == LZ4_LEGACY_MAGIC
+              pos, blocks = off + 4, 0
+              while pos + 4 <= len(buf):
+                  size = struct.unpack_from('<I', buf, pos)[0]
+                  if size == LZ4_LEGACY_MAGIC:
+                      pos += 4
+                      continue
+                  if size == 0:
+                      print(f'lz4-legacy: {blocks} blocks, segment ends at {pos + 4}')
+                      return pos + 4
+                  if size > 8 * 1024 * 1024:
+                      raise ValueError(f'implausible block size {size} at {pos}')
+                  pos += 4 + size
+                  blocks += 1
+              print(f'lz4-legacy: {blocks} blocks, segment ends at EOF {len(buf)}')
+              return len(buf)
+
           # The emulator ships ramdisk.img either as a plain (optionally
-          # compressed) cpio archive or wrapped in an Android boot image
-          # v3/v4 (magic "ANDROID!", no page alignment).
+          # compressed) cpio archive - possibly a CONCATENATION of segments -
+          # or wrapped in an Android boot image v3/v4 (magic "ANDROID!").
           bootimg = False
           if data[:8] == b'ANDROID!':
               kernel_size, ramdisk_size = struct.unpack('<II', data[8:16])
@@ -177,17 +202,37 @@ jobs:
               payload, tail, r_off = data, b'', 0
 
           comp = 'raw'
-          if payload[:4] in (b'\x04\x22\x4d\x18', b'\x02\x21\x4c\x18'):
-              comp = 'lz4'
+          if payload[:4] == b'\x02\x21\x4c\x18':
+              comp = 'lz4legacy'
+              try:
+                  seg_end = scan_lz4_legacy(payload, 0)
+                  blob = payload if seg_end >= len(payload) else payload[:seg_end - 4]
+                  seg_tail = b'' if seg_end >= len(payload) else payload[seg_end:]
+                  payload_out = subprocess.run(['lz4', '-dc'], input=blob,
+                                               capture_output=True, check=True).stdout
+                  print(f'lz4-legacy: decompressed {len(payload_out)} bytes; '
+                        f'preserved tail {len(seg_tail)} bytes, tail head: {seg_tail[:24].hex()}')
+                  tail = seg_tail + tail
+              except ValueError as e:
+                  print('WARN: lz4-legacy scan failed:', e)
+                  payload_out = subprocess.run(['lz4', '-dc'], input=payload,
+                                               capture_output=True, check=True).stdout
+          elif payload[:4] == b'\x04\x22\x4d\x18':
+              comp = 'lz4frame'
               payload_out = subprocess.run(['lz4', '-dc'], input=payload,
                                            capture_output=True, check=True).stdout
           elif payload[:2] == b'\x1f\x8b':
               comp = 'gzip'
-              payload_out = subprocess.run(['gzip', '-dc'], input=payload,
-                                           capture_output=True, check=True).stdout
+              d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              payload_out = d.decompress(payload) + d.flush()
+              consumed = len(payload) - len(d.unused_data)
+              print(f'gzip: consumed {consumed} of {len(payload)}; '
+                    f'preserved tail {len(d.unused_data)} bytes')
+              tail = d.unused_data + tail
           else:
               payload_out = payload
-          print(f'compression: {comp}, cpio magic: {payload_out[:6]}')
+          print(f'compression: {comp}, cpio magic: {payload_out[:6]}, '
+                f'trailers: {payload_out.count(b"TRAILER!!!")}')
           if payload_out[:6] not in (b'070701', b'070707'):
               print(f'::error::unrecognized ramdisk payload (magic {payload_out[:6]!r})')
               sys.exit(2)
@@ -245,23 +290,21 @@ jobs:
               'find . -mindepth 1 -print0 | cpio --null -o -H newc --quiet',
               shell=True, cwd=work, capture_output=True, check=True).stdout
 
-          if bootimg or comp != 'raw':
-              # gzip is the universally supported initramfs format (kernel
-              # CONFIG_RD_GZIP and the emulator both accept it). lz4-legacy
-              # cannot be reproduced with modern lz4 CLI and raw cpio was not
-              # accepted by this boot chain, so always emit gzip here.
-              payload_new = subprocess.run(['gzip', '-9c'], input=new_cpio,
-                                           capture_output=True, check=True).stdout
-          else:
-              payload_new = new_cpio
-          print(f'new cpio bytes: {len(new_cpio)}, new payload bytes: {len(payload_new)}')
+          # gzip is the universally supported initramfs format (kernel
+          # CONFIG_RD_GZIP and the emulator both accept it); the following
+          # segments are re-appended byte-identical so the vendor ramdisk
+          # (fstab etc.) keeps working.
+          payload_new = subprocess.run(['gzip', '-9c'], input=new_cpio,
+                                       capture_output=True, check=True).stdout
+          print(f'new cpio bytes: {len(new_cpio)}, new payload bytes: {len(payload_new)}, '
+                f'preserved tail: {len(tail)}')
 
           if bootimg:
               blob = bytearray(data[:r_off] + payload_new + tail)
               struct.pack_into('<I', blob, 12, len(payload_new))  # ramdisk_size
               blob = bytes(blob)
           else:
-              blob = payload_new
+              blob = payload_new + tail
           open(path, 'wb').write(blob)
           print(f'patched ramdisk written: {len(blob)} bytes')
           PYEOF

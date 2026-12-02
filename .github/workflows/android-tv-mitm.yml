@@ -144,7 +144,9 @@ jobs:
             exit 1
           fi
           echo "--- ramdisk.img first bytes ---"
-          od -A x -t x1z -v "$RD" | head -3
+          od -A x -t x1z -v "$RD" | head -3 || true
+          echo "--- image build.prop (ro.* flags) ---"
+          grep -nE '^ro\.(debuggable|secure|build\.type)' "$IMGDIR/build.prop" 2>/dev/null || echo "(no ro.debuggable/ro.secure in image build.prop)"
           WORK="$(mktemp -d)"
           mkdir -p "$WORK/x"
           cat > /tmp/patch_ramdisk.py <<'PYEOF'
@@ -193,12 +195,20 @@ jobs:
           # run as root so cpio can create device nodes / keep ownership
           subprocess.run(['cpio', '-idm', '--quiet'], input=payload_out,
                          cwd=work, check=True)
+          print('ramdisk entries (depth 2):')
+          for root, dirs, files in os.walk(work):
+              depth = root[len(work):].count(os.sep)
+              if depth <= 1:
+                  for name in dirs + files:
+                      print(' ', os.path.relpath(os.path.join(root, name), work))
 
+          # GKI-style ramdisks have no default.prop; create one. init reads it
+          # before /system/build.prop, so ro.debuggable=1 wins over the
+          # production build settings and adbd allows root.
           dp = os.path.join(work, 'default.prop')
-          if not os.path.isfile(dp):
-              print('::error::default.prop not found inside the ramdisk')
-              print('entries:', os.listdir(work)[:30])
-              sys.exit(2)
+          created = not os.path.isfile(dp)
+          if created:
+              open(dp, 'w').write('')
           print('--- original default.prop ---')
           print(open(dp).read())
 
@@ -218,7 +228,7 @@ jobs:
           # adbd refuses root on production builds; these two properties flip it
           set_prop('ro.debuggable', '1')
           set_prop('ro.secure', '0')
-          print('--- patched default.prop ---')
+          print('--- patched default.prop' + (' (newly created)' if created else '') + ' ---')
           print(open(dp).read())
 
           new_cpio = subprocess.run(
@@ -229,8 +239,12 @@ jobs:
               payload_new = subprocess.run(['gzip', '-9c'], input=new_cpio,
                                            capture_output=True, check=True).stdout
           elif comp == 'lz4':
-              payload_new = subprocess.run(['lz4', '-c'], input=new_cpio,
-                                           capture_output=True, check=True).stdout
+              # the original stream is LZ4 *legacy* format (magic 02 21 4c 18):
+              # repack with --legacy so the loader accepts it unchanged
+              open('/tmp/new.cpio', 'wb').write(new_cpio)
+              subprocess.run(['lz4', '--legacy', '-f', '/tmp/new.cpio', '/tmp/new.lz4'],
+                             check=True)
+              payload_new = open('/tmp/new.lz4', 'rb').read()
           else:
               payload_new = new_cpio
           print(f'new cpio bytes: {len(new_cpio)}, new payload bytes: {len(payload_new)}')
@@ -302,6 +316,7 @@ jobs:
           nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
             -writable-system -no-snapshot -wipe-data -no-audio -no-boot-anim -no-metrics \
             -gpu swiftshader_indirect -memory 2048 -port 5554 \
+            -prop ro.debuggable=1 -prop ro.secure=0 \
             -netdelay none -netspeed full \
             > /tmp/emulator.log 2>&1 &
           EMU_PID=$!

@@ -298,6 +298,106 @@ jobs:
           curl -s -o /dev/null -w 'mitmweb UI local check: %{http_code} (403 = login page, expected)\n' http://127.0.0.1:8081/
           curl -s -x http://127.0.0.1:8080 -o /dev/null -w 'proxy local check (http via mitm): %{http_code}\n' http://example.com
           tail -n 5 /tmp/mitmweb.log
+          # ---- prepare the CA injection pieces NOW: the pre-framework hook
+          # runs during the phase-2 boot, long before the CA step below.
+          # install-ca.sh builds a merged CA store on a tmpfs (full conscrypt
+          # APEX store + the mitmproxy CA) and bind-mounts it over
+          # /apex/com.android.conscrypt/cacerts in the ROOT namespace only.
+          # Integrity check is mandatory: a silently-truncated store breaks
+          # every zygote forked afterwards (framework never comes back).
+          HASH="$(openssl x509 -inform PEM -subject_hash_old -noout -in "$HOME/.mitmproxy/mitmproxy-ca-cert.cer")"
+          echo "$HASH" > /tmp/ca-hash.txt
+          echo "mitmproxy CA subject hash: $HASH (saved for all later steps)"
+          cat > /tmp/install-ca.sh <<'EOS'
+          #!/system/bin/sh
+          HASH="$1"
+          SRC=/data/local/tmp/mitm-ca.pem
+          STORE=/system/etc/security/cacerts
+          APEX=/apex/com.android.conscrypt/cacerts
+          TMP=/data/local/tmp/ca-copy
+          if [ ! -s "$SRC" ]; then
+            echo "ERR: CA source $SRC missing - push it from the host first"
+            exit 2
+          fi
+          if [ ! -d "$APEX" ]; then
+            echo "ERR: conscrypt APEX store not found at $APEX (not activated yet?)"
+            exit 2
+          fi
+          mkdir -p "$TMP" 2>/dev/null
+          rm -f "$TMP"/* 2>/dev/null
+          echo "conscrypt APEX store detected - building the merged store"
+          if ! cp "$APEX"/* "$TMP"/; then
+            echo "ERR: copying the APEX store failed"
+            exit 2
+          fi
+          N_SRC="$(ls -1 "$APEX" | wc -l)"
+          N_COPY="$(ls -1 "$TMP" | wc -l)"
+          if [ "$N_SRC" != "$N_COPY" ]; then
+            echo "ERR: store copy mismatch: apex=$N_SRC copied=$N_COPY"
+            exit 2
+          fi
+          mkdir -p "$STORE" 2>/dev/null
+          if ! mount -t tmpfs tmpfs "$STORE"; then
+            echo "ERR: cannot mount tmpfs on $STORE"
+            exit 2
+          fi
+          cp "$TMP"/* "$STORE"/
+          cp "$SRC" "$STORE/$HASH.0"
+          chown 0:0 "$STORE"/* 2>/dev/null
+          chmod 644 "$STORE"/*
+          chcon u:object_r:system_file:s0 "$STORE"/* 2>/dev/null
+          # bind the merged store over the APEX path in the ROOT namespace
+          # ONLY. Never nsenter into zygote/running app namespaces here.
+          # Every process forked after this moment inherits this mount.
+          if mount --bind "$STORE" "$APEX" 2>/dev/null; then
+            echo "CA_ROOT_BIND_OK"
+          else
+            echo "WARN: global apex bind failed"
+          fi
+          if [ -e "$APEX/$HASH.0" ]; then echo "CA_ROOT_OK"; fi
+          if ls "$STORE/$HASH.0" >/dev/null 2>&1; then
+            echo "CA_OK"
+          else
+            echo "ERR: certificate is not in the store"
+            exit 2
+          fi
+          EOS
+          # preboot-ca.sh: injected by boot_emulator.sh BEFORE the framework
+          # starts. adbd (class core) answers before zygote (class main) and
+          # is already root on the debug-ramdisk boot, so this is a ~5s race
+          # window; if it is ever lost, the CA step falls back to the
+          # post-boot path with one restart.
+          cat > /tmp/preboot-ca.sh <<'EOS'
+          #!/bin/bash
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          A="adb -s emulator-5554"
+          CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
+          HASH="$(cat /tmp/ca-hash.txt 2>/dev/null || openssl x509 -inform PEM -subject_hash_old -noout -in "$CERT")"
+          echo "preboot-ca: hash=$HASH, injecting BEFORE the framework starts"
+          OUT=""
+          for i in 1 2 3 4 5 6 7 8; do
+            OUT="$(timeout 10 $A shell id 2>/dev/null | tr -d '\r' || true)"
+            if echo "$OUT" | grep -q 'uid=0'; then break; fi
+            timeout 10 $A root >/dev/null 2>&1 || true
+            sleep 2
+          done
+          echo "preboot-ca: adbd id: ${OUT:-no answer yet}"
+          if ! echo "$OUT" | grep -q 'uid=0'; then
+            echo "preboot-ca: WARNING - adbd not root; the CA step will use the post-boot fallback"
+            exit 0
+          fi
+          for i in $(seq 1 15); do
+            if timeout 10 $A shell ls /apex/com.android.conscrypt/cacerts >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          timeout 20 $A push "$CERT" /data/local/tmp/mitm-ca.pem >/dev/null 2>&1 || true
+          timeout 20 $A push /tmp/install-ca.sh /data/local/tmp/install-ca.sh >/dev/null 2>&1 || true
+          timeout 20 $A remount >/dev/null 2>&1 || true
+          echo "preboot-ca: mounting the merged CA store into the ROOT namespace"
+          timeout 60 $A shell sh /data/local/tmp/install-ca.sh "$HASH" 2>&1 | sed 's/^/preboot-ca: /'
+          echo "preboot-ca: done at $(date -u '+%H:%M:%S')"
+          EOS
+          chmod +x /tmp/preboot-ca.sh
 
       - name: Boot the Android TV emulator inside Xvfb (phase 1 - stock image)
         run: |
@@ -309,10 +409,21 @@ jobs:
           set -e
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           LOG="${1:-/tmp/emulator.log}"
-          # Create the adb host key pair and expose it as a vendor key BEFORE
-          # launching the emulator: secure-adb images (google-tv) otherwise show
-          # an "allow USB debugging?" confirmation dialog that headless CI can
-          # never click, leaving the device stuck as "unauthorized".
+          # phase 1/2 pass no wipe flag (full wipe); the session health
+          # monitor passes "nowipe" so installed apps and settings survive an
+          # automatic recovery reboot.
+          WIPE="-wipe-data"
+          [ "${2:-}" = "nowipe" ] && WIPE=""
+          # optional 3rd arg: a pre-framework hook. It runs the moment adbd
+          # answers - BEFORE zygote/system_server fork (adbd is class core,
+          # zygote is class main). On the debug-ramdisk boot adbd is already
+          # root, so the whole CA injection takes ~5s and lands inside the
+          # race window: the mounts live in the ROOT (init) namespace, and
+          # every process forked afterwards - zygote, system_server, apps -
+          # inherits the merged CA store. This removes the post-boot
+          # framework restart entirely (it wedged system_server in runs
+          # 47023322779 / 47028696993 and cost 20+ minutes every session).
+          HOOK="${3:-}"
           adb start-server
           ls -l "$HOME/.android/adbkey" "$HOME/.android/adbkey.pub" || true
           export ADB_VENDOR_KEYS="$HOME/.android/adbkey.pub"
@@ -326,41 +437,60 @@ jobs:
           fi
           echo "=== qemu shared libraries still missing (must be empty) ==="
           ldd "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64" 2>/dev/null | grep "not found" || true
-          # phase 1/2 pass no second argument (full wipe); the session health
-          # monitor passes "nowipe" so installed apps and settings survive an
-          # automatic recovery reboot.
-          WIPE="-wipe-data"
-          [ "${2:-}" = "nowipe" ] && WIPE=""
-          nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
-            -writable-system -no-snapshot $WIPE -no-audio -no-boot-anim -no-metrics \
-            -gpu swiftshader_indirect -feature -Vulkan -memory 2048 -port 5554 -show-kernel \
-            -prop ro.debuggable=1 -prop ro.secure=0 -selinux permissive \
-            -netdelay none -netspeed full \
-            > "$LOG" 2>&1 &
-          EMU_PID=$!
-          BOOTED=0
-          for i in $(seq 1 180); do
-            sleep 5
-            if ! kill -0 "$EMU_PID" 2>/dev/null; then
-              echo "::error::Emulator process died after ~$((i*5)) seconds"
-              tail -n 100 "$LOG" || true
-              exit 1
+          EMU_PID=""
+          launch_emu () {
+            nohup "$ANDROID_HOME/emulator/emulator" @"$AVD_NAME" \
+              -writable-system -no-snapshot $WIPE -no-audio -no-boot-anim -no-metrics \
+              -gpu swiftshader_indirect -feature -Vulkan -memory 2048 -port 5554 -show-kernel \
+              -prop ro.debuggable=1 -prop ro.secure=0 -selinux permissive \
+              -netdelay none -netspeed full \
+              >> "$LOG" 2>&1 &
+            EMU_PID=$!
+          }
+          run_hook () {
+            echo "preboot: waiting for adbd (hook: $HOOK)"
+            for i in $(seq 1 40); do
+              if ! kill -0 "$EMU_PID" 2>/dev/null; then break; fi
+              if timeout 15 adb -s emulator-5554 shell true >/dev/null 2>&1; then break; fi
+              sleep 2
+            done
+            if kill -0 "$EMU_PID" 2>/dev/null; then
+              bash "$HOOK" || true
             fi
-            BOOT="$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-            if [ "$BOOT" = "1" ]; then
-              BOOTED=1
-              echo "Emulator booted after ~$((i*5)) seconds"
-              break
-            fi
-          done
-          if [ "$BOOTED" != "1" ]; then
-            echo "::error::Emulator did not boot within 15 minutes"
-            adb devices -l || true
-            echo "=== last kernel/init messages from $LOG ==="
-            grep -aE 'init|panic|unpack|ramdisk|cpio|Rootfs|dm-|verity|avc|denied|secilc' "$LOG" | tail -n 40 || true
-            tail -n 60 "$LOG" || true
-            exit 1
-          fi
+          }
+          wait_boot () {  # $1 = seconds budget
+            for i in $(seq 1 $(( $1 / 5 ))); do
+              sleep 5
+              if ! kill -0 "$EMU_PID" 2>/dev/null; then
+                echo "::error::Emulator process died after ~$((i*5)) seconds"
+                tail -n 100 "$LOG" || true
+                return 2
+              fi
+              BOOT="$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+              if [ "$BOOT" = "1" ]; then
+                echo "Emulator booted after ~$((i*5)) seconds"
+                return 0
+              fi
+            done
+            return 1
+          }
+          launch_emu
+          if [ -n "$HOOK" ] && [ -f "$HOOK" ]; then run_hook; fi
+          if wait_boot 360; then exit 0; fi
+          echo "boot did not complete within 6 minutes - killing and retrying ONCE without the preboot hook"
+          adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+          sleep 5
+          pkill -f qemu-system >/dev/null 2>&1 || true
+          sleep 5
+          LOG="${LOG%.log}-retry.log"
+          launch_emu
+          if wait_boot 360; then exit 0; fi
+          echo "::error::Emulator did not boot within 6 minutes (two attempts, the last one without the CA hook)"
+          adb devices -l || true
+          echo "=== last kernel/init messages from $LOG ==="
+          grep -aE 'init|panic|unpack|ramdisk|cpio|Rootfs|dm-|verity|avc|denied|secilc' "$LOG" | tail -n 40 || true
+          tail -n 60 "$LOG" || true
+          exit 1
           EOS
           chmod +x /tmp/boot_emulator.sh
           echo "boot script saved to /tmp/boot_emulator.sh"
@@ -445,179 +575,112 @@ jobs:
           sleep 5
           echo "emulator stopped - rebooting with the debug-policy ramdisk"
 
-      - name: Reboot the emulator with the debug policy (phase 2 - adb root)
+      - name: Reboot the emulator with the debug policy (phase 2 - adb root + pre-framework CA)
         run: |
-          /tmp/boot_emulator.sh /tmp/emulator-boot2.log
+          /tmp/boot_emulator.sh /tmp/emulator-boot2.log '' /tmp/preboot-ca.sh
 
       - name: Trust mitmproxy CA system-wide and route all traffic through it
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          for i in 1 2 3; do adb -s emulator-5554 root 2>&1 || true; sleep 3; done
-          sleep 5
-          adb -s emulator-5554 wait-for-device
+          A="adb -s emulator-5554"
+          STAMP() { echo "[ca-step $(date -u '+%H:%M:%S')] $*"; }
+          STAMP "verifying root adbd"
+          for i in 1 2 3; do $A root >/dev/null 2>&1 || true; sleep 2; done
+          $A wait-for-device
           ROOT_OK=""
           for i in 1 2 3 4 5; do
-            OUT="$(adb -s emulator-5554 shell id 2>/dev/null | tr -d '\r' || true)"
-            echo "$OUT"
+            OUT="$($A shell id 2>/dev/null | tr -d '\r' || true)"
             echo "$OUT" | grep -q 'uid=0' && ROOT_OK=1 && break
             sleep 3
           done
           if [ -z "$ROOT_OK" ]; then
             echo "::error::adb root failed - check the 'Pull the real platform sepolicy and patch the ramdisk' step above."
-            adb -s emulator-5554 shell getprop ro.build.type ro.debuggable ro.secure 2>/dev/null || true
+            $A shell getprop ro.build.type ro.debuggable ro.secure 2>/dev/null || true
             exit 1
           fi
-          echo "build/prop state:"
-          adb -s emulator-5554 shell getprop ro.build.type
-          adb -s emulator-5554 shell getprop ro.debuggable
-          adb -s emulator-5554 shell getprop ro.secure
+          STAMP "root OK"
           CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
           if [ ! -s "$CERT" ]; then
             echo "::error::mitmproxy CA not found at $CERT - mitmweb did not start correctly"
             tail -n 50 /tmp/mitmweb.log || true
             exit 1
           fi
-          HASH="$(openssl x509 -inform PEM -subject_hash_old -noout -in "$CERT")"
-          echo "mitmproxy CA subject hash: $HASH"
-          # keep a copy on the device for manual install if everything else fails
-          adb -s emulator-5554 push "$CERT" /sdcard/mitmproxy-ca-cert.cer || true
-          # the injection script below reads the CA from here (run 46888352315:
-          # 'cp: bad /data/local/tmp/mitm-ca.pem: No such file or directory' -
-          # this push was missing)
-          adb -s emulator-5554 push "$CERT" /data/local/tmp/mitm-ca.pem
-          adb -s emulator-5554 remount > /tmp/remount.log 2>&1 || true
-          adb -s emulator-5554 shell ls -l /data/local/tmp/mitm-ca.pem
-
-          # Android 14+ keeps the system CA store inside the read-only conscrypt
-          # APEX (/apex/com.android.conscrypt/cacerts). Writing to /system alone
-          # is NOT enough. We build a merged store on a tmpfs and bind-mount it
-          # into every mount namespace (global + zygote + running apps).
-          # See https://httptoolkit.com/blog/android-14-install-system-ca-certificate
-          # UPDATE (runs 46897507931 / 47008980009 / 47023322779): bind-mounting
-          # INSIDE a live process's namespace while it forks deadlocks the mount
-          # locks - settings binder calls then fail forever ('Failure calling
-          # service settings: Failed transaction') and the display pipeline
-          # wedges (screencap hangs). Safe variant: mount ONLY in the root
-          # namespace; the framework restart re-forks every process from root,
-          # so they all inherit the merged store without any nsenter.
-          cat > /tmp/install-ca.sh <<'EOS'
-          #!/system/bin/sh
-          HASH="$1"
-          SRC=/data/local/tmp/mitm-ca.pem
-          STORE=/system/etc/security/cacerts
-          APEX=/apex/com.android.conscrypt/cacerts
-          TMP=/data/local/tmp/ca-copy
-          if [ ! -s "$SRC" ]; then
-            echo "ERR: CA source $SRC missing - push it from the host first"
-            exit 2
-          fi
-          mkdir -p "$TMP" 2>/dev/null
-          rm -f "$TMP"/* 2>/dev/null
-          if [ -d "$APEX" ]; then
-            echo "conscrypt APEX store detected - using Android 14+ injection"
-            cp "$APEX"/* "$TMP"/ 2>/dev/null
-            mkdir -p "$STORE" 2>/dev/null
-            if ! mount -t tmpfs tmpfs "$STORE"; then
-              echo "ERR: cannot mount tmpfs on $STORE"
-              exit 2
-            fi
-            cp "$TMP"/* "$STORE"/
-            cp "$SRC" "$STORE/$HASH.0"
-            chown 0:0 "$STORE"/* 2>/dev/null
-            chmod 644 "$STORE"/*
-            chcon u:object_r:system_file:s0 "$STORE"/* 2>/dev/null
-            # bind the merged store over the APEX path in the ROOT namespace
-            # ONLY. Never nsenter into zygote/running app namespaces here.
-            # Every process re-forked after 'stop; start' inherits this mount.
-            if mount --bind "$STORE" "$APEX" 2>/dev/null; then
-              echo "CA_ROOT_BIND_OK"
-            else
-              echo "WARN: global apex bind failed"
-            fi
-            if [ -e "$APEX/$HASH.0" ]; then echo "CA_ROOT_OK"; fi
-          else
-            echo "classic system store (Android 13 and below)"
-            mount -o remount,rw /system 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
-            if ! cp "$SRC" "$STORE/$HASH.0"; then
-              echo "ERR: cannot write to $STORE"
-              exit 2
-            fi
-            chown 0:0 "$STORE/$HASH.0" 2>/dev/null
-            chmod 644 "$STORE/$HASH.0"
-          fi
-          if ls "$STORE/$HASH.0" >/dev/null 2>&1; then
-            echo "CA_OK"
-          else
-            echo "ERR: certificate is not in the store"
-            exit 2
-          fi
-          EOS
-          adb -s emulator-5554 push /tmp/install-ca.sh /data/local/tmp/install-ca.sh
-          adb -s emulator-5554 shell sh /data/local/tmp/install-ca.sh "$HASH" | tee /tmp/ca-install.log
-          if ! grep -aq CA_OK /tmp/ca-install.log; then
-            echo "::error::CA installation failed - see log above"
-            exit 1
-          fi
-          if grep -aq CA_ROOT_BIND_OK /tmp/ca-install.log; then
-            echo "mitmproxy CA bind-mounted over the conscrypt APEX store in the root namespace"
-          else
-            echo "::warning::root-namespace apex bind failed - see log above"
-          fi
-
-          # ---- ONE framework restart, always required ----
-          # The CA bind now lives ONLY in the root namespace; 'stop; start'
-          # re-forks zygote (and every app) from root, so they inherit the
-          # merged store. This restart is also what has always settled the
-          # mount-namespace storm. With the safe (root-only) injection there
-          # is no live-namespace mutation left to wedge anything.
-          echo "restarting the Android framework so every process inherits the merged CA store"
-          adb -s emulator-5554 shell stop || true
-          sleep 5
-          adb -s emulator-5554 shell start || true
-          # settle gate: only a settings put->get roundtrip proves the provider
-          # is really up ('service check settings' can pass while puts fail).
+          HASH="$(cat /tmp/ca-hash.txt 2>/dev/null || openssl x509 -inform PEM -subject_hash_old -noout -in "$CERT")"
+          echo "$HASH" > /tmp/ca-hash.txt
+          zyg_sees_ca() {
+            timeout 20 $A shell 'for p in $(pidof zygote zygote64); do ls /proc/$p/root/apex/com.android.conscrypt/cacerts/ 2>/dev/null; done' 2>/dev/null | tr -d '\r' | grep -q "$HASH"
+          }
           settings_roundtrip() {
-            timeout 10 adb -s emulator-5554 shell settings put global __ping 1 >/dev/null 2>&1 || true
-            GOT="$(timeout 10 adb -s emulator-5554 shell settings get global __ping 2>/dev/null | tr -d '\r ' || true)"
+            timeout 10 $A shell settings put global __ping 1 >/dev/null 2>&1 || true
+            GOT="$(timeout 10 $A shell settings get global __ping 2>/dev/null | tr -d '\r ' || true)"
             [ "$GOT" = "1" ]
           }
-          SETTLED=0
-          for i in $(seq 1 60); do
-            if settings_roundtrip; then
-              SETTLED=1
-              echo "settings provider roundtrip OK after the framework restart (attempt $i)"
-              break
-            fi
-            sleep 5
-          done
-          if [ "$SETTLED" != "1" ]; then
-            echo "::warning::settings provider still failing transactions after the framework restart - continuing"
-          fi
-          # verify the CA is now visible from the NEW zygote's own namespace
-          # (/proc/<zygote>/root traversal works from the shell domain)
-          ZYG_CA="$(adb -s emulator-5554 shell 'for p in $(pidof zygote zygote64); do ls /proc/$p/root/apex/com.android.conscrypt/cacerts/ 2>/dev/null; done' 2>/dev/null | tr -d '\r' || true)"
-          if echo "$ZYG_CA" | grep -q "$HASH"; then
-            echo "mitmproxy CA visible from the new zygote namespace: apps trust it and HTTPS will be decrypted"
+          # ---------- happy path ----------
+          # The preboot hook injected the CA BEFORE zygote forked, so the
+          # RUNNING framework already has the merged store: no injection,
+          # no framework restart, nothing that can wedge system_server.
+          if zyg_sees_ca; then
+            STAMP "CA already visible from the zygote namespace (preboot injection won) - skipping injection and the framework restart"
           else
-            echo "::warning::CA not visible from zygote namespace - already-running apps may not trust it until restarted"
+            # ---------- fallback: inject now + ONE framework restart ----------
+            STAMP "CA not visible from zygote (preboot hook lost the race) - post-boot injection + one restart"
+            $A push "$CERT" /sdcard/mitmproxy-ca-cert.cer || true
+            $A push "$CERT" /data/local/tmp/mitm-ca.pem
+            $A push /tmp/install-ca.sh /data/local/tmp/install-ca.sh
+            $A remount >/tmp/remount.log 2>&1 || true
+            $A shell sh /data/local/tmp/install-ca.sh "$HASH" | tee /tmp/ca-install.log
+            if ! grep -aq CA_OK /tmp/ca-install.log; then
+              echo "::error::CA installation failed - see log above"
+              exit 1
+            fi
+            STAMP "restarting the framework once so every process inherits the merged store"
+            $A shell stop || true
+            sleep 5
+            $A shell start || true
+            # SHORT settle gate: either settings recovers within ~2 min of
+            # the restart or it is wedged - waiting 5+ min never healed it
+            # (runs 47023322779 / 47028696993 exhausted 310s/408s gates with
+            # the provider still dead).
+            SETTLED=0
+            for i in $(seq 1 20); do
+              if settings_roundtrip; then
+                SETTLED=1
+                STAMP "settings provider settled after the restart (attempt $i)"
+                break
+              fi
+              sleep 5
+            done
+            if [ "$SETTLED" != "1" ]; then
+              echo "::warning::settings provider did not settle within ~2 min of the framework restart - capturing crash evidence and continuing"
+              STAMP "crash-buffer tail (wedge diagnosis):"
+              timeout 20 $A logcat -d -b crash 2>/dev/null | tail -n 25 || true
+              timeout 20 $A shell 'pidof zygote zygote64 system_server' 2>/dev/null || true
+            fi
+            if zyg_sees_ca; then
+              STAMP "CA visible from the (re)started zygote namespace"
+            else
+              echo "::warning::CA still not visible from the zygote namespace - apps may not trust it until the next reboot"
+            fi
           fi
-
-          # global proxy: the emulator host machine is 10.0.2.2 as seen from
-          # Android. Right after boot the settings service can transiently
-          # fail with "Failure calling service settings: Failed transaction"
-          # (run 46890272400) - retry with verification until it sticks.
+          STAMP "settings provider probe"
+          if settings_roundtrip; then
+            STAMP "settings provider healthy"
+          else
+            echo "::warning::settings provider NOT healthy - proxy and setup-skip below may fail; the health monitor auto-recovers the emulator later"
+          fi
+          # ---------- device-wide proxy: 6 x 5s max (was 18 x 10s) ----------
+          STAMP "setting the device-wide proxy"
           PROXY_OK=0
-          for i in $(seq 1 18); do
-            if adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080 >/dev/null 2>&1; then
-              GETP="$(adb -s emulator-5554 shell settings get global http_proxy 2>/dev/null | tr -d '\r' || true)"
+          for i in $(seq 1 6); do
+            if timeout 10 $A shell settings put global http_proxy 10.0.2.2:8080 >/dev/null 2>&1; then
+              GETP="$(timeout 10 $A shell settings get global http_proxy 2>/dev/null | tr -d '\r' || true)"
               if [ "$GETP" = "10.0.2.2:8080" ]; then
                 PROXY_OK=1
-                echo "device-wide proxy set to $GETP (attempt $i)"
+                STAMP "device-wide proxy set to $GETP (attempt $i)"
                 break
               fi
             fi
-            echo "settings put attempt $i failed - retrying in 10s"
-            sleep 10
+            sleep 5
           done
           if [ "$PROXY_OK" != "1" ]; then
             echo "::warning::could not set the device-wide http_proxy automatically. Set it manually in the TV GUI (Settings > Network) or via: adb shell settings put global http_proxy 10.0.2.2:8080"
@@ -650,12 +713,12 @@ jobs:
           # activity until provisioning is marked complete. Mark it complete
           # and disable the wizard packages so the launcher takes over.
           # v2: verified bypass. The old version swallowed every failure with
-          # "|| true", so a wedged settings service (right after the CA
-          # framework restart) silently left the wizard as the HOME activity.
-          # v2 waits for the settings service, verifies each settings put by
-          # read-back, verifies pm disable-user in 'pm list packages -d',
-          # escalates to 'pm uninstall --user 0' if disable fails, force-stops
-          # the wizard if foreground, and fails loudly if it survives.
+          # "|| true", so a wedged settings service silently left the wizard
+          # as the HOME activity. v2 waits for the settings service, verifies
+          # each settings put by read-back, verifies pm disable-user in
+          # 'pm list packages -d', escalates to 'pm uninstall --user 0' if
+          # disable fails, force-stops the wizard if foreground, and fails
+          # loudly if it survives.
           cat > /tmp/skip_setup.sh <<'EOS'
           #!/bin/bash
           set -u
@@ -664,13 +727,13 @@ jobs:
           log() { echo "skip_setup: $*"; }
           # ---------- 1. wait for the settings service ----------
           SETTINGS_UP=0
-          for i in $(seq 1 36); do
+          for i in $(seq 1 12); do
             OUT="$(timeout 15 $A shell service check settings 2>/dev/null | tr -d '\r')"
             if echo "$OUT" | grep -q found; then SETTINGS_UP=1; break; fi
             [ "$i" = "1" ] && log "waiting for settings service..."
             sleep 5
           done
-          [ "$SETTINGS_UP" = "1" ] || log "WARNING settings service still down after 3min - commands may fail"
+          [ "$SETTINGS_UP" = "1" ] || log "WARNING settings service still down after 1min - commands may fail"
           # ---------- 2. settings put + read-back verify ----------
           put_verify() {
             local ns="$1" key="$2" val="$3" tries="${4:-6}" i got
@@ -749,13 +812,18 @@ jobs:
           echo "$HASH" > /tmp/ca-hash.txt
           # ---- automatic recovery used by the session health monitor ----
           # Reboots a dead emulator and re-applies root/CA/proxy/keep-awake.
+          # The reboot re-runs the PREBOOT hook, so the merged CA store is in
+          # place before the framework starts - normally NO framework restart
+          # is needed here (that restart is what wedged system_server in
+          # runs 47023322779 / 47028696993 for the whole session).
           # Xvfb, x11vnc, websockify, mitmweb and all tunnels stay untouched,
           # so the public URLs printed in the summary remain valid.
           cat > /tmp/recover_emulator.sh <<'EOS'
           #!/bin/bash
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          A="adb -s emulator-5554"
           echo "recovery: stopping the old emulator"
-          adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+          $A emu kill >/dev/null 2>&1 || true
           for i in $(seq 1 24); do
             pgrep -f qemu-system >/dev/null || break
             sleep 5
@@ -766,44 +834,42 @@ jobs:
           # emulator's adbd, never a stale connection to the old one
           adb kill-server >/dev/null 2>&1 || true
           adb start-server >/dev/null 2>&1 || true
-          echo "recovery: booting the emulator again (userdata kept)"
-          /tmp/boot_emulator.sh /tmp/emulator-recovery.log nowipe || exit 1
-          for i in $(seq 1 10); do adb -s emulator-5554 root >/dev/null 2>&1 || true; sleep 3; done
-          adb -s emulator-5554 wait-for-device
-          # boot_emulator.sh waits for sys.boot_completed, but a stale adb
-          # target can report it early (run 47008980009 "booted in ~20s").
-          # Re-verify the boot flag before touching the framework.
-          for i in $(seq 1 60); do
-            B="$(timeout 10 adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-            [ "$B" = "1" ] && break
+          echo "recovery: booting the emulator again (userdata kept, CA pre-injected before the framework starts)"
+          /tmp/boot_emulator.sh /tmp/emulator-recovery.log nowipe /tmp/preboot-ca.sh || exit 1
+          for i in $(seq 1 6); do $A root >/dev/null 2>&1 || true; sleep 2; done
+          $A wait-for-device
+          # boot_emulator.sh only exits 0 after sys.boot_completed, but a stale
+          # adb target can report it early (run 47008980009) - re-verify.
+          B=""
+          for i in $(seq 1 12); do
+            B="$(timeout 10 $A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$B" = "1" ]; then break; fi
             sleep 5
           done
           echo "recovery: guest reports sys.boot_completed=$B"
-          sleep 10
-          CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
           HASH="$(cat /tmp/ca-hash.txt 2>/dev/null || true)"
-          if [ -s "$CERT" ] && [ -n "$HASH" ]; then
-            adb -s emulator-5554 push "$CERT" /data/local/tmp/mitm-ca.pem >/dev/null 2>&1 || true
-            adb -s emulator-5554 push /tmp/install-ca.sh /data/local/tmp/install-ca.sh >/dev/null 2>&1 || true
-            adb -s emulator-5554 remount >/dev/null 2>&1 || true
-            adb -s emulator-5554 shell sh /data/local/tmp/install-ca.sh "$HASH" 2>&1 | tail -n 3 || true
-          fi
-          echo "recovery: restarting the Android framework"
-          adb -s emulator-5554 shell stop || true
-          sleep 5
-          adb -s emulator-5554 shell start || true
-          # only a settings put->get roundtrip proves the provider settled;
-          # 'service check settings' alone can pass while puts fail
-          for i in $(seq 1 60); do
-            if timeout 10 adb -s emulator-5554 shell service check settings 2>/dev/null | tr -d '\r' | grep -q found; then
-              timeout 10 adb -s emulator-5554 shell settings put global __ping 1 >/dev/null 2>&1 || true
-              GOT="$(timeout 10 adb -s emulator-5554 shell settings get global __ping 2>/dev/null | tr -d '\r ' || true)"
-              [ "$GOT" = "1" ] && break
-            fi
+          CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
+          ZYG="$(timeout 20 $A shell 'for p in $(pidof zygote zygote64); do ls /proc/$p/root/apex/com.android.conscrypt/cacerts/ 2>/dev/null; done' 2>/dev/null | tr -d '\r' || true)"
+          if [ -s "$CERT" ] && [ -n "$HASH" ] && ! echo "$ZYG" | grep -q "$HASH"; then
+            echo "recovery: CA missing from zygote - post-boot injection + one restart"
+            $A push "$CERT" /data/local/tmp/mitm-ca.pem >/dev/null 2>&1 || true
+            $A push /tmp/install-ca.sh /data/local/tmp/install-ca.sh >/dev/null 2>&1 || true
+            $A remount >/dev/null 2>&1 || true
+            $A shell sh /data/local/tmp/install-ca.sh "$HASH" 2>&1 | tail -n 3 || true
+            $A shell stop || true
             sleep 5
-          done
+            $A shell start || true
+            for i in $(seq 1 20); do
+              timeout 10 $A shell settings put global __ping 1 >/dev/null 2>&1 || true
+              GOT="$(timeout 10 $A shell settings get global __ping 2>/dev/null | tr -d '\r ' || true)"
+              if [ "$GOT" = "1" ]; then break; fi
+              sleep 5
+            done
+          else
+            echo "recovery: CA already visible from zygote (preboot injection) - no framework restart needed"
+          fi
           for i in $(seq 1 6); do
-            adb -s emulator-5554 shell settings put global http_proxy 10.0.2.2:8080 >/dev/null 2>&1 && break
+            if $A shell settings put global http_proxy 10.0.2.2:8080 >/dev/null 2>&1; then break; fi
             sleep 5
           done
           bash /tmp/tv_tune.sh || true
@@ -811,32 +877,32 @@ jobs:
           EOS
           chmod +x /tmp/recover_emulator.sh
           echo "health monitor + auto-recovery scripts ready"
-          # ---- screencap sanity check ----
-          # The mount-namespace bind storm + framework restart can leave the
-          # guest display pipeline wedged: adb getprop still works (so the
-          # health monitor sees a healthy device) but `screencap` blocks
-          # forever - the browser GUIs would show a dead screen. Catch it
-          # here and reboot the emulator once.
+          # ---- screencap sanity check (warn-only) ----
+          # Does NOT trigger an in-step recovery anymore: a full recovery here
+          # re-did CA+restart+gates and cost ~8 minutes while the wedge (if
+          # any) never healed in-step. The health monitor re-checks the
+          # viewer every 5 min and runs the recovery, which now boots with
+          # the preboot hook (wedge-free by construction).
+          STAMP "screencap sanity check (warn-only)"
           SC_OK=0
-          for i in $(seq 1 6); do
-            if timeout 40 adb -s emulator-5554 exec-out screencap -p > /tmp/sc-check.png 2>/dev/null && [ "$(stat -c%s /tmp/sc-check.png 2>/dev/null || echo 0)" -gt 10000 ]; then
+          for i in 1 2 3; do
+            if timeout 20 $A exec-out screencap -p > /tmp/sc-check.png 2>/dev/null && [ "$(stat -c%s /tmp/sc-check.png 2>/dev/null || echo 0)" -gt 10000 ]; then
               SC_OK=1
-              echo "screencap sanity check OK on attempt $i ($(stat -c%s /tmp/sc-check.png) bytes)"
+              STAMP "screencap OK on attempt $i ($(stat -c%s /tmp/sc-check.png) bytes)"
               break
             fi
-            echo "screencap sanity check attempt $i failed - retrying"
-            sleep 10
+            sleep 5
           done
           if [ "$SC_OK" != "1" ]; then
-            echo "::warning::screencap stuck after the framework restart - rebooting the emulator once"
-            bash /tmp/recover_emulator.sh || true
+            echo "::warning::screencap not producing frames yet - NOT blocking here; the health monitor will auto-recover a wedged display"
+            timeout 20 $A logcat -d -b crash 2>/dev/null | tail -n 25 || true
           fi
           # block QUIC/UDP 443 so apps cannot bypass the HTTP proxy
           sudo iptables -A OUTPUT -p udp --dport 443 -j DROP || true
           # nudge some device traffic through the proxy so the capture is not empty
-          timeout 20 adb -s emulator-5554 shell am start -a android.intent.action.VIEW -d "https://example.com" >/dev/null 2>&1 || true
-          if timeout 10 adb -s emulator-5554 shell command -v wget >/dev/null 2>&1; then
-            timeout 30 adb -s emulator-5554 shell wget -q -O /dev/null https://example.com >/dev/null 2>&1 || true
+          timeout 20 $A shell am start -a android.intent.action.VIEW -d "https://example.com" >/dev/null 2>&1 || true
+          if timeout 10 $A shell command -v wget >/dev/null 2>&1; then
+            timeout 30 $A shell wget -q -O /dev/null https://example.com >/dev/null 2>&1 || true
           fi
           sleep 10
           echo "capture.flows size after smoke traffic: $(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0) bytes"

@@ -493,6 +493,13 @@ jobs:
           # is NOT enough. We build a merged store on a tmpfs and bind-mount it
           # into every mount namespace (global + zygote + running apps).
           # See https://httptoolkit.com/blog/android-14-install-system-ca-certificate
+          # UPDATE (runs 46897507931 / 47008980009 / 47023322779): bind-mounting
+          # INSIDE a live process's namespace while it forks deadlocks the mount
+          # locks - settings binder calls then fail forever ('Failure calling
+          # service settings: Failed transaction') and the display pipeline
+          # wedges (screencap hangs). Safe variant: mount ONLY in the root
+          # namespace; the framework restart re-forks every process from root,
+          # so they all inherit the merged store without any nsenter.
           cat > /tmp/install-ca.sh <<'EOS'
           #!/system/bin/sh
           HASH="$1"
@@ -519,24 +526,15 @@ jobs:
             chown 0:0 "$STORE"/* 2>/dev/null
             chmod 644 "$STORE"/*
             chcon u:object_r:system_file:s0 "$STORE"/* 2>/dev/null
-            mount --bind "$STORE" "$APEX" 2>/dev/null || echo "WARN: global apex bind failed"
-            # propagate the merged store into every mount namespace
-            # (zygote first => all apps started later inherit it automatically)
-            for PID in $(cd /proc && ls -d [0-9]* 2>/dev/null); do
-              if [ -e "/proc/$PID/root$APEX" ] && [ ! -e "/proc/$PID/root$APEX/$HASH.0" ]; then
-                if command -v nsenter >/dev/null 2>&1; then
-                  nsenter --mount="/proc/$PID/ns/mnt" -- mount --bind "$STORE" "$APEX" 2>/dev/null || true
-                fi
-                mount --bind "$STORE" "/proc/$PID/root$APEX" 2>/dev/null || true
-              fi
-            done
-            # verify from the zygote's own point of view
-            for ZPID in $(pidof zygote zygote64 2>/dev/null || true); do
-              if [ -e "/proc/$ZPID/root$APEX/$HASH.0" ]; then
-                echo "CA_VISIBLE_IN_ZYGOTE"
-                break
-              fi
-            done
+            # bind the merged store over the APEX path in the ROOT namespace
+            # ONLY. Never nsenter into zygote/running app namespaces here.
+            # Every process re-forked after 'stop; start' inherits this mount.
+            if mount --bind "$STORE" "$APEX" 2>/dev/null; then
+              echo "CA_ROOT_BIND_OK"
+            else
+              echo "WARN: global apex bind failed"
+            fi
+            if [ -e "$APEX/$HASH.0" ]; then echo "CA_ROOT_OK"; fi
           else
             echo "classic system store (Android 13 and below)"
             mount -o remount,rw /system 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
@@ -560,55 +558,48 @@ jobs:
             echo "::error::CA installation failed - see log above"
             exit 1
           fi
-          if grep -aq CA_VISIBLE_IN_ZYGOTE /tmp/ca-install.log; then
-            echo "mitmproxy CA is visible from the zygote namespace: apps trust it and HTTPS will be decrypted"
+          if grep -aq CA_ROOT_BIND_OK /tmp/ca-install.log; then
+            echo "mitmproxy CA bind-mounted over the conscrypt APEX store in the root namespace"
           else
-            echo "::warning::CA not visible from zygote namespace - already-running apps may not trust it until restarted"
+            echo "::warning::root-namespace apex bind failed - see log above"
           fi
 
-          # ---- framework restart: conditional ----
-          # The mount-namespace bind-mount storm above can wedge system_server.
-          # run 46897507931 hit 18 straight 'Failure calling service settings' right
-          # after the injection, after which the screen froze and the guest produced
-          # no more traffic; a clean stop/start settled it there. BUT run 47008980009
-          # showed the opposite: the PROACTIVE stop/start wedged the display pipeline
-          # (screencap hung forever, viewer never produced a frame for the whole
-          # session). So restart ONLY if the settings roundtrip fails, and always
-          # verify with a put->get roundtrip (service check can pass while puts fail).
+          # ---- ONE framework restart, always required ----
+          # The CA bind now lives ONLY in the root namespace; 'stop; start'
+          # re-forks zygote (and every app) from root, so they inherit the
+          # merged store. This restart is also what has always settled the
+          # mount-namespace storm. With the safe (root-only) injection there
+          # is no live-namespace mutation left to wedge anything.
+          echo "restarting the Android framework so every process inherits the merged CA store"
+          adb -s emulator-5554 shell stop || true
+          sleep 5
+          adb -s emulator-5554 shell start || true
+          # settle gate: only a settings put->get roundtrip proves the provider
+          # is really up ('service check settings' can pass while puts fail).
           settings_roundtrip() {
             timeout 10 adb -s emulator-5554 shell settings put global __ping 1 >/dev/null 2>&1 || true
             GOT="$(timeout 10 adb -s emulator-5554 shell settings get global __ping 2>/dev/null | tr -d '\r ' || true)"
             [ "$GOT" = "1" ]
           }
-          HEALTHY=0
-          for i in 1 2 3; do
-            if settings_roundtrip; then HEALTHY=1; break; fi
+          SETTLED=0
+          for i in $(seq 1 60); do
+            if settings_roundtrip; then
+              SETTLED=1
+              echo "settings provider roundtrip OK after the framework restart (attempt $i)"
+              break
+            fi
             sleep 5
           done
-          if [ "$HEALTHY" = "1" ]; then
-            echo "settings provider healthy after CA injection - skipping the framework restart"
-          else
-            echo "restarting the Android framework to settle the mount namespaces"
-            adb -s emulator-5554 shell stop || true
-            sleep 5
-            adb -s emulator-5554 shell start || true
-            SETTLED=0
-            for i in $(seq 1 60); do
-              if settings_roundtrip; then
-                SETTLED=1
-                echo "settings provider roundtrip OK after the framework restart (attempt $i)"
-                break
-              fi
-              sleep 5
-            done
-            if [ "$SETTLED" != "1" ]; then
-              echo "::warning::settings provider still failing transactions after the framework restart - continuing"
-            fi
+          if [ "$SETTLED" != "1" ]; then
+            echo "::warning::settings provider still failing transactions after the framework restart - continuing"
           fi
-          if adb -s emulator-5554 shell ls /apex/com.android.conscrypt/cacerts/ 2>/dev/null | tr -d '\r' | grep -q "$HASH"; then
-            echo "CA still visible after the framework restart"
+          # verify the CA is now visible from the NEW zygote's own namespace
+          # (/proc/<zygote>/root traversal works from the shell domain)
+          ZYG_CA="$(adb -s emulator-5554 shell 'for p in $(pidof zygote zygote64); do ls /proc/$p/root/apex/com.android.conscrypt/cacerts/ 2>/dev/null; done' 2>/dev/null | tr -d '\r' || true)"
+          if echo "$ZYG_CA" | grep -q "$HASH"; then
+            echo "mitmproxy CA visible from the new zygote namespace: apps trust it and HTTPS will be decrypted"
           else
-            echo "::warning::CA not visible after the framework restart"
+            echo "::warning::CA not visible from zygote namespace - already-running apps may not trust it until restarted"
           fi
 
           # global proxy: the emulator host machine is 10.0.2.2 as seen from
@@ -640,13 +631,13 @@ jobs:
           cat > /tmp/tv_tune.sh <<'EOS'
           #!/bin/bash
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          adb -s emulator-5554 shell svc power stayon true >/dev/null 2>&1 || true
-          adb -s emulator-5554 shell settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
-          adb -s emulator-5554 shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
-          adb -s emulator-5554 shell settings put global screen_off_timeout 2147483647 >/dev/null 2>&1 || true
-          adb -s emulator-5554 shell settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
-          adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-          adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+          timeout 15 adb -s emulator-5554 shell svc power stayon true >/dev/null 2>&1 || true
+          timeout 15 adb -s emulator-5554 shell settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
+          timeout 15 adb -s emulator-5554 shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+          timeout 15 adb -s emulator-5554 shell settings put global screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+          timeout 15 adb -s emulator-5554 shell settings put secure screensaver_enabled 0 >/dev/null 2>&1 || true
+          timeout 15 adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+          timeout 20 adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
           # also skip the first-boot TV setup wizard on every re-tune (the
           # auto-recovery script calls this script after each reboot)
           bash /tmp/skip_setup.sh >/dev/null 2>&1 || true
@@ -674,7 +665,7 @@ jobs:
           # ---------- 1. wait for the settings service ----------
           SETTINGS_UP=0
           for i in $(seq 1 36); do
-            OUT="$($A shell service check settings 2>/dev/null | tr -d '\r')"
+            OUT="$(timeout 15 $A shell service check settings 2>/dev/null | tr -d '\r')"
             if echo "$OUT" | grep -q found; then SETTINGS_UP=1; break; fi
             [ "$i" = "1" ] && log "waiting for settings service..."
             sleep 5
@@ -684,8 +675,8 @@ jobs:
           put_verify() {
             local ns="$1" key="$2" val="$3" tries="${4:-6}" i got
             for i in $(seq 1 "$tries"); do
-              $A shell settings put "$ns" "$key" "$val" >/dev/null 2>&1
-              got="$($A shell settings get "$ns" "$key" 2>/dev/null | tr -d '\r ')"
+              timeout 10 $A shell settings put "$ns" "$key" "$val" >/dev/null 2>&1
+              got="$(timeout 10 $A shell settings get "$ns" "$key" 2>/dev/null | tr -d '\r ')"
               if [ "$got" = "$val" ]; then
                 log "OK $ns/$key=$val (attempt $i)"
                 return 0
@@ -700,21 +691,21 @@ jobs:
           put_verify global  device_provisioned  1  || RC=1
           put_verify secure  tv_user_setup_complete 1 || RC=1
           # ---------- 3/4. disable wizard packages, verify, escalate ----------
-          WIZ="$($A shell pm list packages 2>/dev/null | tr -d '\r' | sed 's/^package://' | grep -iE 'setupwizard|setupwraith|wraith|provision' || true)"
+          WIZ="$(timeout 20 $A shell pm list packages 2>/dev/null | tr -d '\r' | sed 's/^package://' | grep -iE 'setupwizard|setupwraith|wraith|provision' || true)"
           for P in $WIZ com.google.android.tungsten.setupwraith; do
             [ -z "$P" ] && continue
             DISABLED=0
             for i in $(seq 1 3); do
-              $A shell pm disable-user --user 0 "$P" >/dev/null 2>&1
-              if $A shell pm list packages -d 2>/dev/null | tr -d '\r' | grep -q "package:$P$"; then
+              timeout 20 $A shell pm disable-user --user 0 "$P" >/dev/null 2>&1
+              if timeout 20 $A shell pm list packages -d 2>/dev/null | tr -d '\r' | grep -q "package:$P$"; then
                 DISABLED=1; log "OK disabled wizard package $P (attempt $i)"; break
               fi
               sleep 3
             done
             if [ "$DISABLED" != "1" ]; then
               log "disable-user failed for $P - escalating to pm uninstall --user 0"
-              if $A shell pm uninstall --user 0 "$P" >/dev/null 2>&1; then
-                if ! $A shell pm list packages 2>/dev/null | tr -d '\r' | grep -q "package:$P$"; then
+              if timeout 30 $A shell pm uninstall --user 0 "$P" >/dev/null 2>&1; then
+                if ! timeout 20 $A shell pm list packages 2>/dev/null | tr -d '\r' | grep -q "package:$P$"; then
                   log "OK uninstalled (user 0) wizard package $P"
                 else
                   log "WARNING uninstall did not remove $P"
@@ -726,13 +717,13 @@ jobs:
           done
           # ---------- 5. kill wizard if foreground, verify launcher took over ----------
           for round in $(seq 1 6); do
-            FOCUS="$($A shell dumpsys window 2>/dev/null | tr -d '\r' | grep -m1 'mCurrentFocus' | sed 's/.*mCurrentFocus=//' || true)"
+            FOCUS="$(timeout 15 $A shell dumpsys window 2>/dev/null | tr -d '\r' | grep -m1 'mCurrentFocus' | sed 's/.*mCurrentFocus=//' || true)"
             PKG="$(echo "$FOCUS" | sed -n 's/.* u0 \([^/ ]*\).*/\1/p')"
             case "$PKG" in
               *setup*|*wizard*|*wraith*|*provision*|*tungsten*)
                 log "round $round: wizard still foreground ($FOCUS) - force-stop"
-                $A shell am force-stop "$PKG" >/dev/null 2>&1 || true
-                $A shell am kill "$PKG" >/dev/null 2>&1 || true
+                timeout 20 $A shell am force-stop "$PKG" >/dev/null 2>&1 || true
+                timeout 20 $A shell am kill "$PKG" >/dev/null 2>&1 || true
                 sleep 4
                 ;;
               *)
@@ -741,10 +732,10 @@ jobs:
                 ;;
             esac
           done
-          $A shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-          $A shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+          timeout 15 $A shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+          timeout 20 $A shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
           sleep 2
-          FOCUS_FINAL="$($A shell dumpsys window 2>/dev/null | tr -d '\r' | grep -m1 'mCurrentFocus' | sed 's/.*mCurrentFocus=//' || true)"
+          FOCUS_FINAL="$(timeout 15 $A shell dumpsys window 2>/dev/null | tr -d '\r' | grep -m1 'mCurrentFocus' | sed 's/.*mCurrentFocus=//' || true)"
           log "final foreground: $FOCUS_FINAL"
           if echo "$FOCUS_FINAL" | grep -qiE 'setup|wizard|wraith|provision'; then
             log "RESULT: FAILED - wizard still in foreground after all attempts"
@@ -771,6 +762,10 @@ jobs:
           done
           pkill -f qemu-system >/dev/null 2>&1 || true
           sleep 3
+          # reset the adb server so the boot detection talks to the NEW
+          # emulator's adbd, never a stale connection to the old one
+          adb kill-server >/dev/null 2>&1 || true
+          adb start-server >/dev/null 2>&1 || true
           echo "recovery: booting the emulator again (userdata kept)"
           /tmp/boot_emulator.sh /tmp/emulator-recovery.log nowipe || exit 1
           for i in $(seq 1 10); do adb -s emulator-5554 root >/dev/null 2>&1 || true; sleep 3; done
@@ -839,9 +834,9 @@ jobs:
           # block QUIC/UDP 443 so apps cannot bypass the HTTP proxy
           sudo iptables -A OUTPUT -p udp --dport 443 -j DROP || true
           # nudge some device traffic through the proxy so the capture is not empty
-          adb -s emulator-5554 shell am start -a android.intent.action.VIEW -d "https://example.com" >/dev/null 2>&1 || true
-          if adb -s emulator-5554 shell command -v wget >/dev/null 2>&1; then
-            adb -s emulator-5554 shell wget -q -O /dev/null https://example.com >/dev/null 2>&1 || true
+          timeout 20 adb -s emulator-5554 shell am start -a android.intent.action.VIEW -d "https://example.com" >/dev/null 2>&1 || true
+          if timeout 10 adb -s emulator-5554 shell command -v wget >/dev/null 2>&1; then
+            timeout 30 adb -s emulator-5554 shell wget -q -O /dev/null https://example.com >/dev/null 2>&1 || true
           fi
           sleep 10
           echo "capture.flows size after smoke traffic: $(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0) bytes"
@@ -852,10 +847,10 @@ jobs:
           if ! bash /tmp/skip_setup.sh; then
             echo "::warning::setup wizard bypass FAILED - see skip_setup lines above for which step failed (settings put / pm disable / foreground check). The TV GUI will keep showing the wizard."
           fi
-          adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
+          timeout 40 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
           identify -format 'after-setup-skip.png: %wx%h mean=%[fx:int(mean*255)]\n' /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
           echo "--- disabled (setup-related) packages ---"
-          adb -s emulator-5554 shell pm list packages -d 2>/dev/null | tr -d '\r' | grep -iE 'setup|wraith|provision' || true
+          timeout 20 adb -s emulator-5554 shell pm list packages -d 2>/dev/null | tr -d '\r' | grep -iE 'setup|wraith|provision' || true
 
       - name: Start VNC server and noVNC web GUI
         run: |
@@ -1048,9 +1043,11 @@ jobs:
           PYEOF
           TV_VIEWER_KEY="$TV_VIEWER_KEY" nohup python3 /tmp/tv_screen_server.py > /tmp/tv_screen_server.log 2>&1 &
           # ---- evidence: guest framebuffer vs what x11vnc actually streams ----
+          # (screencap is timeout-guarded: a wedged display pipeline would
+          # otherwise hang this step forever - run 47023322779 sat here 20+ min)
           bash /tmp/tv_tune.sh >/dev/null 2>&1 || true
           sleep 2
-          adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest.png || true
+          timeout 40 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest.png || true
           xwd -root -silent 2>/dev/null | convert xwd:- /home/runner/screen-evidence/x11.png || true
           echo "--- screen evidence (mean luminance 0..255) ---"
           for f in /home/runner/screen-evidence/*.png; do
@@ -1061,10 +1058,10 @@ jobs:
           echo "GUEST_MEAN=$GUEST_MEAN X11_MEAN=$X11_MEAN"
           if [ "$GUEST_MEAN" != "?" ] && [ "$GUEST_MEAN" -lt 8 ]; then
             echo "::warning::guest framebuffer itself is black - sending WAKEUP + HOME and re-capturing"
-            adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP || true
-            adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME || true
+            timeout 20 adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP || true
+            timeout 20 adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME || true
             sleep 4
-            adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest-after-wake.png || true
+            timeout 40 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest-after-wake.png || true
             identify -format 'guest-after-wake.png: mean=%[fx:int(mean*255)]\n' /home/runner/screen-evidence/guest-after-wake.png || true
           fi
           if [ "$X11_MEAN" != "?" ] && [ "$GUEST_MEAN" != "?" ] && [ "$GUEST_MEAN" -ge 20 ] && [ "$X11_MEAN" -lt 8 ]; then

@@ -1013,8 +1013,6 @@ jobs:
           if ! bash /tmp/skip_setup.sh; then
             echo "::warning::setup wizard bypass FAILED - see skip_setup lines above for which step failed (settings put / pm disable / foreground check). The TV GUI will keep showing the wizard."
           fi
-          timeout 40 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
-          identify -format 'after-setup-skip.png: %wx%h mean=%[fx:int(mean*255)]\n' /home/runner/screen-evidence/after-setup-skip.png 2>/dev/null || true
           echo "--- disabled (setup-related) packages ---"
           timeout 20 adb -s emulator-5554 shell pm list packages -d 2>/dev/null | tr -d '\r' | grep -iE 'setup|wraith|provision' || true
 
@@ -1038,16 +1036,16 @@ jobs:
             tail -n 10 /tmp/websockify.log || true
           fi
 
-      - name: Screen evidence + adb screencap web viewer (X11-free GUI)
+      - name: adb screencap web viewer (X11-free GUI)
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           command -v adb >/dev/null || { echo "::error::adb not on PATH"; exit 1; }
-          sudo apt-get install -y -qq imagemagick x11-apps >/dev/null
+          # imagemagick: the health monitor's screen-luma wedge check needs 'convert'
+          sudo apt-get install -y -qq imagemagick >/dev/null
           python3 -m pip install --quiet pillow
           # public key: only people holding the URL can watch / send input
           TV_VIEWER_KEY="$(openssl rand -hex 12)"
           echo "TV_VIEWER_KEY=$TV_VIEWER_KEY" >> "$GITHUB_ENV"
-          mkdir -p /home/runner/screen-evidence
           # ---- tiny screencap viewer: streams the REAL guest framebuffer over
           # adb (screencap -> JPEG, ~1 fps) and maps browser clicks/buttons to
           # adb input. It never touches X11/GL, so it keeps working even when
@@ -1217,34 +1215,11 @@ jobs:
           ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
           PYEOF
           TV_VIEWER_KEY="$TV_VIEWER_KEY" nohup python3 /tmp/tv_screen_server.py > /tmp/tv_screen_server.log 2>&1 &
-          # ---- evidence: guest framebuffer vs what x11vnc actually streams ----
-          # (screencap is timeout-guarded: a wedged display pipeline would
-          # otherwise hang this step forever - run 47023322779 sat here 20+ min)
+          # re-apply keep-awake so the first frames the viewer serves show
+          # content (tv_tune does WAKEUP + HOME, so a dimmed screen never
+          # reaches the first frame)
           bash /tmp/tv_tune.sh >/dev/null 2>&1 || true
           sleep 2
-          timeout 40 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest.png || true
-          xwd -root -silent 2>/dev/null | convert xwd:- /home/runner/screen-evidence/x11.png || true
-          echo "--- screen evidence (mean luminance 0..255) ---"
-          for f in /home/runner/screen-evidence/*.png; do
-            identify -format '%f: %wx%h mean=%[fx:int(mean*255)] std=%[fx:int(standard_deviation*255)]\n' "$f" || true
-          done
-          GUEST_MEAN="$(convert /home/runner/screen-evidence/guest.png -colorspace Gray -format '%[fx:int(mean*255)]' info:- 2>/dev/null || echo '?')"
-          X11_MEAN="$(convert /home/runner/screen-evidence/x11.png -colorspace Gray -format '%[fx:int(mean*255)]' info:- 2>/dev/null || echo '?')"
-          echo "GUEST_MEAN=$GUEST_MEAN X11_MEAN=$X11_MEAN"
-          if [ "$GUEST_MEAN" != "?" ] && [ "$GUEST_MEAN" -lt 8 ]; then
-            echo "::warning::guest framebuffer itself is black - sending WAKEUP + HOME and re-capturing"
-            timeout 20 adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP || true
-            timeout 20 adb -s emulator-5554 shell am start -a android.intent.action.MAIN -c android.intent.category.HOME || true
-            sleep 4
-            timeout 40 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest-after-wake.png || true
-            identify -format 'guest-after-wake.png: mean=%[fx:int(mean*255)]\n' /home/runner/screen-evidence/guest-after-wake.png || true
-          fi
-          if [ "$X11_MEAN" != "?" ] && [ "$GUEST_MEAN" != "?" ] && [ "$GUEST_MEAN" -ge 20 ] && [ "$X11_MEAN" -lt 8 ]; then
-            echo "::warning::X11 framebuffer black while guest renders - noVNC will stay black, use the screencap viewer URL"
-          fi
-          echo "--- display / power state ---"
-          adb -s emulator-5554 shell dumpsys power 2>/dev/null | grep -E 'mWakefulness=|Display Power|mHoldingDisplaySuspendBlocker' | head -n 6 || true
-          adb -s emulator-5554 shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4 || true
           echo "--- screencap viewer local check (check-first poll) ---"
           for i in 1 2 3 4 5 6 7 8; do
             CODE="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:6090/screen.jpg?key=$TV_VIEWER_KEY" || true)"
@@ -1616,11 +1591,6 @@ jobs:
                 bash /tmp/recover_emulator.sh || true
                 VIEWER_FAILS=0
               fi
-              # refresh the evidence files roughly once an hour (final artifact keeps the newest)
-              if [ $((SECONDS % 3600)) -lt 300 ]; then
-                timeout 40 adb -s emulator-5554 exec-out screencap -p > /home/runner/screen-evidence/guest-latest.png 2>/dev/null || true
-                xwd -root -silent 2>/dev/null | convert xwd:- /home/runner/screen-evidence/x11-latest.png 2>/dev/null || true
-              fi
             else
               FAILS=$((FAILS+1))
               echo "$STAMP WARNING: emulator unresponsive (failure #$FAILS)"
@@ -1648,12 +1618,4 @@ jobs:
         with:
           name: capture-flows
           path: /home/runner/capture.flows
-          if-no-files-found: ignore
-
-      - name: Upload final screen evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: screen-evidence-final
-          path: /home/runner/screen-evidence/
           if-no-files-found: ignore

@@ -8,6 +8,7 @@ One workflow spins up a fully instrumented **Android TV emulator** on a GitHub-h
 | TV screen in your **browser** (public URL) | Xvfb + x11vnc + noVNC, tunneled via a free Cloudflare quick tunnel (`*.trycloudflare.com`) |
 | **ADB connect** from anywhere | emulator `adbd` (5555) tunneled via `bore.pub` TCP tunnel |
 | **HTTP(S) capture** | mitmweb with its web UI on a public URL; mitmproxy CA installed as a *system* cert — on Android 14 the read-only conscrypt APEX store is overlaid with a merged tmpfs store via bind-mounts into every mount namespace (global + zygote + running apps, see [HTTPToolkit's method](https://httptoolkit.com/blog/android-14-install-system-ca-certificate/)); device-wide proxy `10.0.2.2:8080`; QUIC blocked |
+| **Shell screen** (full bash on the runner VM) | `ttyd` web terminal on its own public URL (Cloudflare quick tunnel + `localhost.run` fallback), login `runner` + per-session password from the job summary; use it for `adb`, VM root (`sudo -i`), pulling files (`wget`) and serving files back (`python3 -m http.server` + `cloudflared`); auto-restarted by the health monitor |
 
 ## Run it
 
@@ -18,6 +19,7 @@ One workflow spins up a fully instrumented **Android TV emulator** on a GitHub-h
 ```
 TV screen in your browser (noVNC) | https://<random>.trycloudflare.com/vnc.html?autoconnect=true
 VNC password                      | <random>
+Runner shell (ttyd)               | https://<random>.trycloudflare.com (login runner / <random>)
 mitmweb capture UI                | https://<random>.trycloudflare.com (password: <random>)
 ADB                               | adb connect bore.pub:<port>
 Global HTTP(S) proxy              | bore.pub:<port>
@@ -36,6 +38,7 @@ curl -X POST \
 ## Using the session
 
 - **Keyboard = TV remote**: arrow keys move the D-pad, `Enter` = select, `Esc` = Back, `Home` = Home.
+- **Shell screen**: open the runner shell URL and log in with `runner` / the password from the summary. You get a full bash on the VM with a ready-made banner: `adb -s emulator-5554 shell` (device shell), `adb root`, `adb -s emulator-5554 install app.apk`, `sudo -i` (VM root), `wget <url>` to download files onto the VM, and `python3 -m http.server 8899` + `~/bin/cloudflared tunnel --url http://localhost:8899` to serve files from the VM back to your PC.
 - **ADB**: `adb connect bore.pub:<port>`. If it says *unauthorized*, accept the debugging dialog on the TV screen (via the browser GUI) once.
 - **Apps**: the AOSP `android-tv` image has no Play Store — sideload with `adb -s emulator-5554 install app.apk`. All app HTTP(S) traffic then shows up in the mitmweb UI (inspect, filter, export as HAR/flows).
 - **Capture dump**: every flow is appended to `capture.flows`, uploaded as the `capture-flows` artifact when the job ends.
@@ -43,6 +46,7 @@ curl -X POST \
 
 ## Notes & limits
 
+- **Boot speed**: every fixed wait is a condition poll (mitmweb CA, noVNC, viewer frames, first capture flow, qemu shutdown, adb-root, tunnel URLs — check-first, 2 s interval). The Android SDK, the pulled debug sepolicy and the tunnel binaries are cached (`actions/cache`): a repeat run with the same image skips the whole phase-1 stock boot (~3 min) and the cmdline-tools download, because the debug-policy ramdisk is re-patched directly from the cached policy. The stock ramdisk is always restored from a `.stock` backup first, so the cache can never feed a pre-patched image.
 - Sessions die with the job (hard cap ~5 h, `timeout-minutes: 330`). Tunnels/URLs/passwords are random per run.
 - The repo is **public**, so workflow logs and job summaries — including tunnel URLs and passwords — are visible to anyone. Use a private repo if the captured traffic is sensitive.
 - One session at a time (`concurrency` cancels the previous run).

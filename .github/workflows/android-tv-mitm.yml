@@ -41,6 +41,17 @@ jobs:
       TV_IMAGE: system-images;android-${{ inputs.api_level }};${{ inputs.tv_tag }};x86
 
     steps:
+      - name: Restore session caches (Android SDK + debug policy + tunnel binaries)
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/android-tv-sdk
+            /home/runner/sepolicy-cache
+            /home/runner/bin
+          key: tv-session-${{ inputs.api_level }}-${{ inputs.tv_tag }}-v1
+          restore-keys: |
+            tv-session-${{ inputs.api_level }}-${{ inputs.tv_tag }}-
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -60,18 +71,51 @@ jobs:
             libxi6 libxrandr2 libxss1 libxtst6 libsm6 libice6
           git clone --depth 1 https://github.com/novnc/noVNC "$HOME/noVNC"
 
-      - name: Set up Android SDK with TV system image
+      - id: probe
+        name: Set up Android SDK with TV system image (cache-aware)
         run: |
-          mkdir -p "$ANDROID_HOME/cmdline-tools"
-          curl -sSL -o /tmp/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q /tmp/clt.zip -d "$ANDROID_HOME/cmdline-tools"
-          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
-          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          if ! "$SDKM" "emulator" "platform-tools" "$TV_IMAGE"; then
-            echo "::error::Could not install $TV_IMAGE. TV images currently available:"
-            "$SDKM" --list 2>/dev/null | grep -Ei '(android-tv|google-tv)' || true
-            exit 1
+          MARK="$ANDROID_HOME/.setup-ok"
+          if [ -f "$MARK" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ] \
+             && [ -x "$ANDROID_HOME/emulator/emulator" ] \
+             && [ -d "$ANDROID_HOME/$(echo "${TV_IMAGE//;//}")" ]; then
+            echo "SDK cache hit - skipping the cmdline-tools download and the sdkmanager install (~2 min saved)"
+          else
+            rm -f "$MARK"
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+              curl -sSL -o /tmp/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+              unzip -q /tmp/clt.zip -d "$ANDROID_HOME/cmdline-tools"
+              rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+              mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+            fi
+            SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+            if ! "$SDKM" "emulator" "platform-tools" "$TV_IMAGE"; then
+              echo "::error::Could not install $TV_IMAGE. TV images currently available:"
+              "$SDKM" --list 2>/dev/null | grep -Ei '(android-tv|google-tv)' || true
+              exit 1
+            fi
+          fi
+          touch "$MARK"
+          # The cache must never feed a pre-patched image: if the SDK comes
+          # from the cache, restore the pristine stock ramdisk first. The
+          # patch step re-creates the .stock backup when it is missing.
+          IMGDIR="$ANDROID_HOME/$(echo "${TV_IMAGE//;//}")"
+          RD="$IMGDIR/ramdisk.img"
+          if [ -f "$RD.stock" ]; then
+            cp "$RD.stock" "$RD"
+            echo "stock ramdisk restored from $RD.stock ($(stat -c%s "$RD") bytes)"
+          fi
+          # Probe: is a VALID debug policy cached? A repeat run with the same
+          # image then skips the ENTIRE phase-1 stock boot (~3 min saved).
+          P="$HOME/sepolicy-cache/plat_sepolicy.cil"
+          if [ -f "$MARK" ] && [ -s "$P" ] && [ "$(stat -c%s "$P")" -ge 100000 ] \
+             && grep -q '(type su)' "$P" && grep -q '(allow ' "$P"; then
+            echo "have_policy=true" >> "$GITHUB_OUTPUT"
+            echo "cached debug policy found ($(stat -c%s "$P") bytes) - phase-1 stock boot will be SKIPPED"
+          else
+            echo "have_policy=false" >> "$GITHUB_OUTPUT"
+            echo "no valid cached debug policy - phase-1 stock boot is required"
           fi
 
       - name: Create the Android TV AVD (1080p)
@@ -288,13 +332,18 @@ jobs:
           EOS
           chmod +x /tmp/start_mitmweb.sh
           bash /tmp/start_mitmweb.sh
-          sleep 10
+          CA_OK=0
+          for i in $(seq 1 30); do
+            if [ -s "$HOME/.mitmproxy/mitmproxy-ca-cert.cer" ]; then CA_OK=1; break; fi
+            sleep 1
+          done
           ls -l "$HOME/.mitmproxy/" || true
-          if [ ! -s "$HOME/.mitmproxy/mitmproxy-ca-cert.cer" ]; then
+          if [ "$CA_OK" != "1" ]; then
             echo "::error::mitmproxy CA was not generated - mitmweb failed to start"
             cat /tmp/mitmweb.log || true
             exit 1
           fi
+          echo "mitmproxy CA ready after ~${i}s (condition poll, not a fixed sleep)"
           curl -s -o /dev/null -w 'mitmweb UI local check: %{http_code} (403 = login page, expected)\n' http://127.0.0.1:8081/
           curl -s -x http://127.0.0.1:8080 -o /dev/null -w 'proxy local check (http via mitm): %{http_code}\n' http://example.com
           tail -n 5 /tmp/mitmweb.log
@@ -399,11 +448,13 @@ jobs:
           EOS
           chmod +x /tmp/preboot-ca.sh
 
-      - name: Boot the Android TV emulator inside Xvfb (phase 1 - stock image)
+      - name: Save the emulator boot script (phase 1, phase 2 and recovery share it)
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           # Reusable boot script: phase 2 (after the ramdisk is patched with
           # the debug policy) invokes the same script for the second boot.
+          # Saved in its own ALWAYS-running step: a cached-policy run skips
+          # phase 1 entirely, and phase 2 still needs this script.
           cat > /tmp/boot_emulator.sh <<'EOS'
           #!/bin/bash
           set -e
@@ -430,7 +481,10 @@ jobs:
           # start Xvfb/openbox only if not already running (phase 2 reuses them)
           if ! pgrep -x Xvfb >/dev/null; then
             Xvfb :99 -screen 0 2000x1200x24 -nolisten tcp -ac +extension GLX +render -noreset &
-            sleep 2
+            for i in $(seq 1 20); do
+              [ -S /tmp/.X11-unix/X99 ] && break
+              sleep 0.5
+            done
           fi
           if ! pgrep -x openbox >/dev/null; then
             openbox > /tmp/openbox.log 2>&1 &
@@ -458,17 +512,17 @@ jobs:
               bash "$HOOK" || true
             fi
           }
-          wait_boot () {  # $1 = seconds budget
-            for i in $(seq 1 $(( $1 / 5 ))); do
-              sleep 5
+          wait_boot () {  # $1 = seconds budget; 3s condition poll
+            for i in $(seq 1 $(( $1 / 3 ))); do
+              sleep 3
               if ! kill -0 "$EMU_PID" 2>/dev/null; then
-                echo "::error::Emulator process died after ~$((i*5)) seconds"
+                echo "::error::Emulator process died after ~$((i*3)) seconds"
                 tail -n 100 "$LOG" || true
                 return 2
               fi
               BOOT="$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
               if [ "$BOOT" = "1" ]; then
-                echo "Emulator booted after ~$((i*5)) seconds"
+                echo "Emulator booted after ~$((i*3)) seconds"
                 return 0
               fi
             done
@@ -479,9 +533,9 @@ jobs:
           if wait_boot 360; then exit 0; fi
           echo "boot did not complete within 6 minutes - killing and retrying ONCE without the preboot hook"
           adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
-          sleep 5
+          for i in $(seq 1 20); do pgrep -f qemu-system >/dev/null || break; sleep 1; done
           pkill -f qemu-system >/dev/null 2>&1 || true
-          sleep 5
+          for i in $(seq 1 10); do pgrep -f qemu-system >/dev/null || break; sleep 1; done
           LOG="${LOG%.log}-retry.log"
           launch_emu
           if wait_boot 360; then exit 0; fi
@@ -494,6 +548,11 @@ jobs:
           EOS
           chmod +x /tmp/boot_emulator.sh
           echo "boot script saved to /tmp/boot_emulator.sh"
+
+      - name: Boot the Android TV emulator inside Xvfb (phase 1 - stock image)
+        if: steps.probe.outputs.have_policy != 'true'
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           /tmp/boot_emulator.sh /tmp/emulator-boot1.log
 
       - name: Pull the real platform sepolicy and patch the ramdisk (debug policy + su)
@@ -502,14 +561,21 @@ jobs:
           set -e
           # system.img is a GPT disk image (run 46885483969: debugfs reported
           # "Found a gpt partition table"), so host-side extraction is not
-          # practical. The stock boot just succeeded, and
-          # /system/etc/selinux/plat_sepolicy.cil is world-readable - pull it
-          # from the RUNNING device instead. Run 46844125825 proved that a
+          # practical. plat_sepolicy.cil is world-readable - on a fresh run it
+          # is pulled from the RUNNING stock (phase-1) device; on a repeat run
+          # the validated copy from the sepolicy cache is reused and the whole
+          # phase-1 stock boot is skipped. Run 46844125825 proved that a
           # hand-written minimal CIL cannot work: with /force_debuggable
           # present, init REPLACES the whole platform policy with the debug
           # file, so the debug policy must be the image's own policy.
-          adb -s emulator-5554 shell ls -la /system/etc/selinux/ || true
-          adb -s emulator-5554 pull /system/etc/selinux/plat_sepolicy.cil /tmp/plat_sepolicy.cil
+          if [ "${{ steps.probe.outputs.have_policy }}" = "true" ]; then
+            echo "=== using the cached debug policy (no phase-1 boot happened) ==="
+            cp "$HOME/sepolicy-cache/plat_sepolicy.cil" /tmp/plat_sepolicy.cil
+          else
+            echo "=== fresh run: pulling plat_sepolicy.cil from the phase-1 device ==="
+            adb -s emulator-5554 shell ls -la /system/etc/selinux/ || true
+            adb -s emulator-5554 pull /system/etc/selinux/plat_sepolicy.cil /tmp/plat_sepolicy.cil
+          fi
           SIZE=$(stat -c%s /tmp/plat_sepolicy.cil 2>/dev/null || echo 0)
           echo "pulled plat_sepolicy.cil: $SIZE bytes"
           if [ "$SIZE" -lt 100000 ] || ! grep -q '(class ' /tmp/plat_sepolicy.cil || ! grep -q '(allow ' /tmp/plat_sepolicy.cil; then
@@ -538,6 +604,14 @@ jobs:
           CILEOF
           echo "--- su-domain tail of the debug policy ---"
           tail -n 8 /tmp/plat_sepolicy.cil
+          # Cache the FINAL policy (su domain included) for future runs. The
+          # probe re-validates it, and the appends above are grep-guarded, so
+          # re-applying them to a cached copy stays idempotent.
+          if [ "${{ steps.probe.outputs.have_policy }}" != "true" ]; then
+            mkdir -p "$HOME/sepolicy-cache"
+            cp /tmp/plat_sepolicy.cil "$HOME/sepolicy-cache/plat_sepolicy.cil"
+            echo "debug policy cached for future runs (sepolicy-cache/)"
+          fi
 
           # Files appended to the ramdisk as an extra cpio archive. The GKI
           # escape hatch (system/core/init/first_stage_init.cpp): if
@@ -555,25 +629,34 @@ jobs:
           cp /tmp/plat_sepolicy.cil "$WORK/extra/userdebug_plat_sepolicy.cil"
           ls -la "$WORK/extra"
           RD="$ANDROID_HOME/$(echo "${TV_IMAGE//;//}")/ramdisk.img"
+          # Back up the STOCK ramdisk once: the SDK cache then carries both
+          # files, and every later run re-patches from the pristine copy.
+          if [ ! -f "$RD.stock" ]; then
+            cp "$RD" "$RD.stock"
+            echo "stock ramdisk backed up to $RD.stock ($(stat -c%s "$RD.stock") bytes)"
+          fi
           echo "--- ramdisk.img first bytes ---"
           od -A x -t x1z -v "$RD" | head -3 || true
           sudo python3 /tmp/patch_ramdisk.py "$RD" "$WORK/extra"
           echo "patched ramdisk in place:"
           ls -la "$RD"
 
-          # Stop the phase-1 emulator; the next step reboots it with the
-          # patched ramdisk.
-          adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
-          for i in $(seq 1 24); do
-            if ! pgrep -f qemu-system >/dev/null; then break; fi
-            sleep 5
-          done
-          if pgrep -f qemu-system >/dev/null; then
-            echo "::error::emulator did not stop"
-            exit 1
+          if [ "${{ steps.probe.outputs.have_policy }}" = "true" ]; then
+            echo "no phase-1 emulator is running - going straight to the debug-policy boot"
+          else
+            # Stop the phase-1 emulator; the next step reboots it with the
+            # patched ramdisk. (2s condition poll, not a fixed sleep)
+            adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
+            for i in $(seq 1 60); do
+              pgrep -f qemu-system >/dev/null || break
+              sleep 2
+            done
+            if pgrep -f qemu-system >/dev/null; then
+              echo "::error::emulator did not stop"
+              exit 1
+            fi
+            echo "emulator stopped - rebooting with the debug-policy ramdisk"
           fi
-          sleep 5
-          echo "emulator stopped - rebooting with the debug-policy ramdisk"
 
       - name: Reboot the emulator with the debug policy (phase 2 - adb root + pre-framework CA)
         run: |
@@ -584,21 +667,20 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           A="adb -s emulator-5554"
           STAMP() { echo "[ca-step $(date -u '+%H:%M:%S')] $*"; }
-          STAMP "verifying root adbd"
-          for i in 1 2 3; do $A root >/dev/null 2>&1 || true; sleep 2; done
+          STAMP "verifying root adbd (root + id checked together - condition poll)"
           $A wait-for-device
           ROOT_OK=""
-          for i in 1 2 3 4 5; do
+          for i in 1 2 3 4 5 6; do
+            $A root >/dev/null 2>&1 || true
             OUT="$($A shell id 2>/dev/null | tr -d '\r' || true)"
-            echo "$OUT" | grep -q 'uid=0' && ROOT_OK=1 && break
-            sleep 3
+            if echo "$OUT" | grep -q 'uid=0'; then ROOT_OK=1; STAMP "root OK (attempt $i)"; break; fi
+            sleep 2
           done
           if [ -z "$ROOT_OK" ]; then
             echo "::error::adb root failed - check the 'Pull the real platform sepolicy and patch the ramdisk' step above."
             $A shell getprop ro.build.type ro.debuggable ro.secure 2>/dev/null || true
             exit 1
           fi
-          STAMP "root OK"
           CERT="$HOME/.mitmproxy/mitmproxy-ca-cert.cer"
           if [ ! -s "$CERT" ]; then
             echo "::error::mitmproxy CA not found at $CERT - mitmweb did not start correctly"
@@ -824,12 +906,15 @@ jobs:
           A="adb -s emulator-5554"
           echo "recovery: stopping the old emulator"
           $A emu kill >/dev/null 2>&1 || true
-          for i in $(seq 1 24); do
+          for i in $(seq 1 60); do
             pgrep -f qemu-system >/dev/null || break
-            sleep 5
+            sleep 2
           done
           pkill -f qemu-system >/dev/null 2>&1 || true
-          sleep 3
+          for i in $(seq 1 10); do
+            pgrep -f qemu-system >/dev/null || break
+            sleep 1
+          done
           # reset the adb server so the boot detection talks to the NEW
           # emulator's adbd, never a stale connection to the old one
           adb kill-server >/dev/null 2>&1 || true
@@ -904,8 +989,13 @@ jobs:
           if timeout 10 $A shell command -v wget >/dev/null 2>&1; then
             timeout 30 $A shell wget -q -O /dev/null https://example.com >/dev/null 2>&1 || true
           fi
-          sleep 10
-          echo "capture.flows size after smoke traffic: $(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0) bytes"
+          FLOW_WAIT=0
+          for i in $(seq 1 10); do
+            FZ="$(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0)"
+            if [ "$FZ" -gt 0 ]; then FLOW_WAIT=$i; break; fi
+            sleep 1
+          done
+          echo "capture.flows size after smoke traffic: $(stat -c%s "$HOME/capture.flows" 2>/dev/null || echo 0) bytes${FLOW_WAIT:+ (first flow captured after ~${FLOW_WAIT}s)}"
 
       - name: Bypass the Android TV first-boot setup wizard
         run: |
@@ -926,8 +1016,17 @@ jobs:
             > /tmp/x11vnc.log 2>&1 &
           nohup websockify --web="$HOME/noVNC" 6080 localhost:5900 \
             > /tmp/websockify.log 2>&1 &
-          sleep 3
-          curl -s -o /dev/null -w 'noVNC local check: %{http_code}\n' http://localhost:6080/vnc.html
+          NOVNC_OK=0
+          for i in $(seq 1 15); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:6080/vnc.html || true)"
+            if [ "$CODE" = "200" ]; then NOVNC_OK=1; break; fi
+            sleep 1
+          done
+          echo "noVNC local check: HTTP ${CODE:-?} (ready after ~${i}s)"
+          if [ "$NOVNC_OK" != "1" ]; then
+            echo "::warning::noVNC did not answer on 6080 within 15s - tail of websockify log:"
+            tail -n 10 /tmp/websockify.log || true
+          fi
 
       - name: Screen evidence + adb screencap web viewer (X11-free GUI)
         run: |
@@ -1136,26 +1235,106 @@ jobs:
           echo "--- display / power state ---"
           adb -s emulator-5554 shell dumpsys power 2>/dev/null | grep -E 'mWakefulness=|Display Power|mHoldingDisplaySuspendBlocker' | head -n 6 || true
           adb -s emulator-5554 shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4 || true
-          echo "--- screencap viewer local check ---"
-          for i in 1 2 3 4 5 6; do
-            sleep 3
-            CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:6090/screen.jpg?key=$TV_VIEWER_KEY" || true)"
+          echo "--- screencap viewer local check (check-first poll) ---"
+          for i in 1 2 3 4 5 6 7 8; do
+            CODE="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:6090/screen.jpg?key=$TV_VIEWER_KEY" || true)"
             echo "viewer /screen.jpg check #$i: HTTP $CODE (want 200)"
             if [ "$CODE" = "200" ]; then break; fi
+            sleep 3
           done
+
+      - name: Shell screen - ttyd web terminal on the runner (full bash)
+        run: |
+          mkdir -p "$HOME/bin"
+          TTYD_BIN="$HOME/bin/ttyd"
+          if [ ! -x "$TTYD_BIN" ]; then
+            TTYD_URL="$(curl -s https://api.github.com/repos/tsl0922/ttyd/releases/latest | grep -oE 'https://[^"]+ttyd\.x86_64' | head -n 1 || true)"
+            if [ -n "$TTYD_URL" ] && curl -sSL -o "$TTYD_BIN" "$TTYD_URL"; then
+              chmod +x "$TTYD_BIN"
+            fi
+          fi
+          if [ ! -x "$TTYD_BIN" ]; then
+            sudo apt-get install -y -qq ttyd >/dev/null 2>&1 || true
+            TTYD_BIN="$(command -v ttyd || true)"
+          fi
+          if [ -z "$TTYD_BIN" ] || [ ! -x "$TTYD_BIN" ]; then
+            echo "::error::ttyd could not be installed (GitHub release download and apt both failed)"
+            exit 1
+          fi
+          echo "ttyd binary: $TTYD_BIN"
+          SHELL_PW="$(openssl rand -hex 6)"
+          echo "SHELL_PW=$SHELL_PW" >> "$GITHUB_ENV"
+          export SHELL_PW
+          # ---- login banner: printed at the top of every new shell session ----
+          cat > /home/runner/shell-banner.sh <<'EOS'
+          export PS1='\[\e[32m\]runner@tv\[\e[0m\]:\[\e[34m\]\w\[\e[0m\]\$ '
+          clear
+          cat <<'BANNER'
+
+          ============================================================
+            Android TV emulator - runner shell (full bash + sudo)
+          ============================================================
+           Device via adb:
+             adb devices                                  # emulator-5554 expected
+             adb -s emulator-5554 shell                   # device shell
+             adb root                                     # adbd as root (google-tv image)
+             adb -s emulator-5554 install /path/to/app.apk
+             adb -s emulator-5554 exec-out screencap -p > tv.png
+
+           Send files from the runner to your PC:
+             mkdir -p ~/share && cp <your-files> ~/share/
+             cd ~/share && python3 -m http.server 8899 >/dev/null 2>&1 &
+             ~/bin/cloudflared tunnel --url http://localhost:8899
+             # open the printed https://...trycloudflare.com URL in a browser
+
+           Pull files onto the runner (from your PC):
+             wget <direct-download-url> -O ~/app.apk      # or curl -sLO <url>
+
+           Root on the VM: sudo -i
+           TV screen / capture UI URLs and passwords: see the job summary.
+          ============================================================
+
+          BANNER
+          EOS
+          chmod +x /home/runner/shell-banner.sh
+          # ---- restartable launcher (the session health monitor re-runs it) ----
+          cat > /tmp/start_ttyd.sh <<EOS
+          #!/bin/bash
+          nohup "$TTYD_BIN" -W -p 7681 -c "runner:\$SHELL_PW" \
+            bash --init-file /home/runner/shell-banner.sh >> /tmp/ttyd.log 2>&1 &
+          EOS
+          chmod +x /tmp/start_ttyd.sh
+          bash /tmp/start_ttyd.sh
+          CODE="000"
+          for i in $(seq 1 15); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7681/ || true)"
+            if [ "$CODE" = "401" ] || [ "$CODE" = "200" ]; then break; fi
+            sleep 1
+          done
+          echo "ttyd local check: HTTP $CODE (401 = login prompt, server is up)"
 
       - name: Create public URLs (cloudflared for web UIs, bore for raw TCP)
         run: |
           mkdir -p "$HOME/bin"
-          curl -sSL -o "$HOME/bin/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x "$HOME/bin/cloudflared"
-          BORE_URL="$(curl -s https://api.github.com/repos/ekzhang/bore/releases/latest | grep -oE 'https://[^"]+x86_64-unknown-linux[^"]+' | head -n 1 || true)"
-          if [ -z "$BORE_URL" ]; then
-            BORE_URL="https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz"
+          # Binaries come from the session cache when possible (see the
+          # actions/cache step at the top) - download only what is missing.
+          if [ ! -x "$HOME/bin/cloudflared" ]; then
+            curl -sSL -o "$HOME/bin/cloudflared" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            chmod +x "$HOME/bin/cloudflared"
+          else
+            echo "cloudflared restored from cache"
           fi
-          curl -sSL "$BORE_URL" -o /tmp/bore.tgz
-          tar -xzf /tmp/bore.tgz -C "$HOME/bin"
-          chmod +x "$HOME/bin/bore"
+          if [ ! -x "$HOME/bin/bore" ]; then
+            BORE_URL="$(curl -s https://api.github.com/repos/ekzhang/bore/releases/latest | grep -oE 'https://[^"]+x86_64-unknown-linux[^"]+' | head -n 1 || true)"
+            if [ -z "$BORE_URL" ]; then
+              BORE_URL="https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz"
+            fi
+            curl -sSL "$BORE_URL" -o /tmp/bore.tgz
+            tar -xzf /tmp/bore.tgz -C "$HOME/bin"
+            chmod +x "$HOME/bin/bore"
+          else
+            echo "bore restored from cache"
+          fi
           CF="$HOME/bin/cloudflared"
           # Quick-tunnel registration on api.trycloudflare.com is occasionally
           # rate-limited or 5xx-ed, especially with two registrations launched
@@ -1166,9 +1345,10 @@ jobs:
             nohup "$CF" tunnel --url "http://localhost:$1" --protocol http2 --no-autoupdate > "$2" 2>&1 &
           }
           wait_cf_url () {  # $1 = local port, $2 = log file; echoes the URL
+            # check FIRST, then 2s poll - a quick-tunnel URL usually appears
+            # within 2-8s, so the old sleep-5-first pattern wasted ~5s/tunnel
             local PORT="$1" LOG="$2" URL="" i
-            for i in $(seq 1 24); do
-              sleep 5
+            for i in $(seq 1 40); do
               URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG" 2>/dev/null | head -n 1 || true)"
               if [ -n "$URL" ]; then echo "$URL"; return 0; fi
               if ! pgrep -f "cloudflared tunnel --url http://localhost:$PORT" >/dev/null; then
@@ -1176,6 +1356,7 @@ jobs:
                 tail -n 8 "$LOG" >&2 2>/dev/null || true
                 start_cf "$PORT" "$LOG"
               fi
+              sleep 2
             done
             echo "$URL"
             return 1
@@ -1189,6 +1370,12 @@ jobs:
           start_cf 6090 /tmp/cf-viewer.log
           VIEWER_URL="$(wait_cf_url 6090 /tmp/cf-viewer.log || true)"
           echo "VIEWER_URL=$VIEWER_URL"
+          # the runner shell (ttyd) gets its own quick tunnel as well; among
+          # the trycloudflare registrations it is LAST on purpose - quick
+          # tunnel registration from one runner IP is rate-limited
+          start_cf 7681 /tmp/cf-shell.log
+          SHELL_URL="$(wait_cf_url 7681 /tmp/cf-shell.log || true)"
+          echo "SHELL_URL=$SHELL_URL"
           # raw TCP: ADB port and the mitmproxy port. bore prints its assigned
           # public port in the LAST "bore.pub:<port>" mention of its log, so
           # grep with tail -n 1 (earlier mentions are the registrar address).
@@ -1199,8 +1386,7 @@ jobs:
           start_bore 8080 /tmp/bore-proxy.log
           ADB_EP=""
           PROXY_EP=""
-          for i in $(seq 1 24); do
-            sleep 5
+          for i in $(seq 1 40); do
             if [ -z "$ADB_EP" ]; then
               ADB_EP="$(grep -oE 'listening at bore\.pub:[0-9]+' /tmp/bore-adb.log 2>/dev/null | grep -oE 'bore\.pub:[0-9]+' | tail -n 1 || true)"
             fi
@@ -1218,6 +1404,7 @@ jobs:
               tail -n 8 /tmp/bore-proxy.log >&2 2>/dev/null || true
               start_bore 8080 /tmp/bore-proxy.log
             fi
+            sleep 2
           done
           echo "ADB_EP=$ADB_EP"
           echo "PROXY_EP=$PROXY_EP"
@@ -1229,14 +1416,14 @@ jobs:
           if [ -z "$ADB_EP" ]; then
             echo "bore.pub unreachable - starting cloudflared TCP tunnel for ADB"
             nohup "$CF" tunnel --url tcp://localhost:5555 --protocol http2 --no-autoupdate > /tmp/cf-adb.log 2>&1 &
-            for i in $(seq 1 24); do
-              sleep 5
+            for i in $(seq 1 40); do
               CF_ADB_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-adb.log 2>/dev/null | head -n 1 || true)"
               if [ -n "$CF_ADB_URL" ]; then break; fi
               if ! pgrep -f "cloudflared tunnel --url tcp://localhost:5555" >/dev/null; then
                 echo "cloudflared tcp :5555 died without a URL (round $i) - restarting" >&2
                 nohup "$CF" tunnel --url tcp://localhost:5555 --protocol http2 --no-autoupdate > /tmp/cf-adb.log 2>&1 &
               fi
+              sleep 2
             done
             if [ -n "$CF_ADB_URL" ]; then ADB_EP="${CF_ADB_URL#https://}"; fi
             echo "ADB_EP=$ADB_EP"
@@ -1245,14 +1432,14 @@ jobs:
             echo "bore.pub unreachable - starting cloudflared TCP tunnel for the HTTP proxy"
             nohup "$CF" tunnel --url tcp://localhost:8080 --protocol http2 --no-autoupdate > /tmp/cf-proxy.log 2>&1 &
             CF_PROXY_URL=""
-            for i in $(seq 1 24); do
-              sleep 5
+            for i in $(seq 1 40); do
               CF_PROXY_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf-proxy.log 2>/dev/null | head -n 1 || true)"
               if [ -n "$CF_PROXY_URL" ]; then break; fi
               if ! pgrep -f "cloudflared tunnel --url tcp://localhost:8080" >/dev/null; then
                 echo "cloudflared tcp :8080 died without a URL (round $i) - restarting" >&2
                 nohup "$CF" tunnel --url tcp://localhost:8080 --protocol http2 --no-autoupdate > /tmp/cf-proxy.log 2>&1 &
               fi
+              sleep 2
             done
             if [ -n "$CF_PROXY_URL" ]; then PROXY_EP="cf-tcp:${CF_PROXY_URL#https://}"; fi
             echo "PROXY_EP=$PROXY_EP"
@@ -1264,10 +1451,10 @@ jobs:
               -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
               -R 80:localhost:"$1" nokey@localhost.run > "$2" 2>&1 &
             local URL="" i
-            for i in $(seq 1 8); do
-              sleep 5
+            for i in $(seq 1 12); do
               URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.lhr\.life' "$2" 2>/dev/null | head -n 1 || true)"
               if [ -n "$URL" ]; then echo "$URL"; return 0; fi
+              sleep 2
             done
             echo ""
             return 1
@@ -1287,6 +1474,11 @@ jobs:
             VIEWER_URL="$(lhr_fallback 6090 /tmp/lhr-viewer.log || true)"
             echo "VIEWER_URL=$VIEWER_URL"
           fi
+          if [ -z "$SHELL_URL" ]; then
+            echo "trycloudflare failed for the runner shell - falling back to localhost.run"
+            SHELL_URL="$(lhr_fallback 7681 /tmp/lhr-shell.log || true)"
+            echo "SHELL_URL=$SHELL_URL"
+          fi
           # End-to-end check THROUGH the public URLs (catches half-up tunnels)
           if [ -n "$GUI_URL" ]; then
             echo "public noVNC check: HTTP $(curl -s -m 20 -o /dev/null -w '%{http_code}' "$GUI_URL/vnc.html" || true) (want 200)"
@@ -1297,10 +1489,14 @@ jobs:
           if [ -n "$VIEWER_URL" ]; then
             echo "public viewer check: HTTP $(curl -s -m 30 -o /dev/null -w '%{http_code}' "${VIEWER_URL}/screen.jpg?key=${TV_VIEWER_KEY}" || true) (200 = live frames)"
           fi
+          if [ -n "$SHELL_URL" ]; then
+            echo "public shell check: HTTP $(curl -s -m 20 -o /dev/null -w '%{http_code}' "$SHELL_URL/" || true) (401 = ttyd login prompt, good)"
+          fi
           {
             echo "GUI_URL=$GUI_URL"
             echo "MITM_URL=$MITM_URL"
             echo "VIEWER_URL=$VIEWER_URL"
+            echo "SHELL_URL=$SHELL_URL"
             echo "ADB_EP=$ADB_EP"
             echo "PROXY_EP=$PROXY_EP"
           } >> "$GITHUB_ENV"
@@ -1308,6 +1504,7 @@ jobs:
           if [ -z "$GUI_URL" ]; then MISSING="$MISSING noVNC-url"; fi
           if [ -z "$MITM_URL" ]; then MISSING="$MISSING mitmweb-url"; fi
           if [ -z "$VIEWER_URL" ]; then MISSING="$MISSING viewer-url"; fi
+          if [ -z "$SHELL_URL" ]; then MISSING="$MISSING shell-url"; fi
           if [ -z "$ADB_EP" ]; then MISSING="$MISSING adb-endpoint"; fi
           if [ -n "$MISSING" ]; then
             echo "::error::Public endpoints failed to come up:$MISSING - tunnel log tails:"
@@ -1325,6 +1522,7 @@ jobs:
             echo "| TV screen in your browser (screencap viewer - always works, ~1 fps) | ${VIEWER_URL}/?key=${TV_VIEWER_KEY} |"
             echo "| TV screen in your browser (noVNC - live emulator window; use the viewer if this stays black) | ${GUI_URL}/vnc.html?autoconnect=true |"
             echo "| VNC password | \`${VNC_PW}\` |"
+            echo "| Runner shell (full bash on the VM: adb, root, downloads, file server) | ${SHELL_URL} - login \`runner\` / \`${SHELL_PW}\` |"
             echo "| mitmweb capture UI | ${MITM_URL} (password: \`${MITM_WEB_PW}\`) |"
             if [ "${ADB_EP#bore.pub:}" != "$ADB_EP" ]; then
               echo "| ADB | \`adb connect ${ADB_EP}\` |"
@@ -1345,6 +1543,7 @@ jobs:
             echo "The screencap viewer streams the real device framebuffer over adb, so it is immune to X11/GPU rendering problems: click the picture to tap, use the buttons for D-pad/system keys, or type text into the box."
             echo "The mitmproxy CA is installed as a system certificate and the device-wide proxy is 10.0.2.2:8080, so app HTTP(S) traffic shows up in mitmweb."
             echo "Install apps to inspect with: \`adb -s emulator-5554 install app.apk\`."
+            echo "Runner shell: a full bash on the VM (ttyd, login runner + the password above). Inside it: \`adb -s emulator-5554 shell\` for the device, \`adb root\`, \`sudo -i\` for VM root, \`wget <url>\` to pull files onto the VM, and \`python3 -m http.server 8899\` + \`~/bin/cloudflared tunnel --url http://localhost:8899\` to serve files back to your PC. The shell login banner repeats these commands."
             echo "All captured flows are also saved to \`capture.flows\` and uploaded as a job artifact when the session ends."
             echo
             echo "If \`adb connect\` from your machine shows *unauthorized*, accept the debugging dialog on the TV screen via the browser GUI."
@@ -1425,6 +1624,10 @@ jobs:
             if ! pgrep -f "mitmweb" >/dev/null; then
               echo "$STAMP mitmweb died - restarting it"
               bash /tmp/start_mitmweb.sh || true
+            fi
+            if ! pgrep -x ttyd >/dev/null; then
+              echo "$STAMP ttyd shell died - restarting it (same URL + password)"
+              bash /tmp/start_ttyd.sh || true
             fi
           done
           echo "Session time is up."

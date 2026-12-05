@@ -359,6 +359,11 @@ jobs:
           echo "mitmproxy CA subject hash: $HASH (saved for all later steps)"
           cat > /tmp/install-ca.sh <<'EOS'
           #!/system/bin/sh
+          # SELinux may be ENFORCING on recovery boots (the -selinux permissive
+          # boot flag is only reliably honored on fresh phase-2 boots). Mounts
+          # below need a permissive window; adbd runs as su, and the debug
+          # policy marks su typepermissive, so setenforce is allowed.
+          setenforce 0 2>/dev/null || true
           HASH="$1"
           SRC=/data/local/tmp/mitm-ca.pem
           STORE=/system/etc/security/cacerts
@@ -386,7 +391,7 @@ jobs:
             exit 2
           fi
           mkdir -p "$STORE" 2>/dev/null
-          if ! mount -t tmpfs tmpfs "$STORE"; then
+          if ! mount -t tmpfs -o context=u:object_r:system_file:s0 tmpfs "$STORE"; then
             echo "ERR: cannot mount tmpfs on $STORE"
             exit 2
           fi
@@ -394,7 +399,12 @@ jobs:
           cp "$SRC" "$STORE/$HASH.0"
           chown 0:0 "$STORE"/* 2>/dev/null
           chmod 644 "$STORE"/*
-          chcon u:object_r:system_file:s0 "$STORE"/* 2>/dev/null
+          # -R is critical: the DIRECTORY itself must be system_file too. A
+          # bare tmpfs dir is labeled u:object_r:tmpfs:s0, which system_server
+          # cannot traverse under enforcing SELinux - then
+          # SystemCertificateSource.getDirectory() gets list()==null and
+          # system_server crash-loops (blank screen, screencap hangs).
+          chcon -R u:object_r:system_file:s0 "$STORE" 2>/dev/null
           # bind the merged store over the APEX path in the ROOT namespace
           # ONLY. Never nsenter into zygote/running app namespaces here.
           # Every process forked after this moment inherits this mount.
